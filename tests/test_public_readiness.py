@@ -84,16 +84,21 @@ class that a reader provably cannot catch by reading.
 from __future__ import annotations
 
 import dataclasses
+import operator
 import os
 import re
 import subprocess
 import sys
 import warnings
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import compress
 from pathlib import Path
 
 import pytest
+from launch_budget import COUNTER
+from template_cache import session_root
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -157,11 +162,17 @@ _PUBLIC_ID_PREFIXES = (
     "SSPL",
     "BUSL",
     "PSF",  # SPDX licence ids, in docs/credits.md
+    "EUPL",
+    "OSL",
+    "CDDL",
+    "QPL",  # SPDX licence ids, in scripts/check_licenses.py's DENIED list
+    "IEEE",  # the floating-point standard (IEEE-754), named where float precision is reasoned about
     "GUT",
     "GDUNIT",  # the two supported test frameworks
     "BLE",
     "RUF",  # ruff rule codes
     "WDG",  # the invented prefix this module's own tests use
+    "GM",  # backlog item ids, in gdmutant-backlog.md and its archive
 )
 
 #: A tracker id is a shape, not a word: a short uppercase prefix and a number. Writing the rule
@@ -625,6 +636,40 @@ def _projection(lines: list[str], joiner: str) -> _Projection:
 
 
 @dataclass(frozen=True)
+class _Roles:
+    """Where a name is public on purpose, as two patterns made from the same list of roles.
+
+    `anywhere` counts wherever it matches. `at_line_start` is the same roles without the guard
+    in front of each, and counts only where the role opens its source line (see `_role_spans`).
+    """
+
+    anywhere: re.Pattern[str]
+    at_line_start: re.Pattern[str]
+
+
+def _role_spans(roles: _Roles, projection: _Projection) -> list[tuple[int, int]]:
+    """The `(start, end)` of every role in one projection.
+
+    A lookahead finds a role at every start, so one that ran over from the line before cannot use
+    up a role that starts on this line. A role's start guard reads the character before it, and
+    where the line break was closed up that character is the last one of the line before: `---`
+    over `Copyright 2026 <owner>` reads `---Copyright`. So a role that opens its source line is
+    also looked for without its guard, there and nowhere else.
+    """
+    text, line_of = projection.text, projection.line_of
+    anywhere = re.compile(f"(?=({roles.anywhere.pattern}))", roles.anywhere.flags)
+    spans = [role.span(1) for role in anywhere.finditer(text)]
+    # Where a line opens, the character before is on another line. Built from `map` and
+    # `compress`, because a loop in Python over every character costs a whole-tree scan seconds.
+    openings = compress(range(1, len(line_of)), map(operator.ne, line_of, line_of[1:]))
+    for here in openings:
+        role = roles.at_line_start.match(text, here)
+        if role is not None:
+            spans.append(role.span())
+    return spans
+
+
+@dataclass(frozen=True)
 class Match:
     """One rule hit, written the way somebody fixing it needs to read it."""
 
@@ -638,8 +683,13 @@ class Match:
         return f"  {self.rel}{where}: {self.context}  <- matched {self.matched!r}"
 
 
-def _matches_in(pattern: re.Pattern[str], path: Path) -> list[Match]:
-    """Every place `pattern` hits in one tracked file: its name first, then its text."""
+def _matches_in(pattern: re.Pattern[str], path: Path, allowed: _Roles | None = None) -> list[Match]:
+    """Every place `pattern` hits in one tracked file: its name first, then its text.
+
+    A hit that lies wholly inside a span of `allowed`, found in the same projection the hit came
+    from, is left out. A hit that only exists after joining lines has no span of its own to hide in,
+    and a role that began on an earlier line than the hit hides nothing.
+    """
     rel = path.relative_to(REPO_ROOT).as_posix()
     found: list[Match] = []
     # The repository-relative path, never the absolute one, which would name the checkout's own
@@ -656,8 +706,18 @@ def _matches_in(pattern: re.Pattern[str], path: Path) -> list[Match]:
     seen: set[tuple[int, str]] = set()
     for joiner in _JOINERS:
         projection = _projection(lines, joiner)
+        spans = _role_spans(allowed, projection) if allowed else []
         for match in pattern.finditer(projection.text):
             number = projection.line_of[match.start()]
+            # A role hides a hit only when it starts on the hit's own line. One that began on an
+            # earlier line reached the hit only across the joined line break.
+            if any(
+                start <= match.start()
+                and match.end() <= end
+                and projection.line_of[start] == number
+                for start, end in spans
+            ):
+                continue
             key = (number, match.group(0))
             if key in seen:
                 continue
@@ -673,7 +733,9 @@ def _matches_in(pattern: re.Pattern[str], path: Path) -> list[Match]:
     return found
 
 
-def _matches(pattern: re.Pattern[str], paths: Iterable[Path]) -> list[Match]:
+def _matches(
+    pattern: re.Pattern[str], paths: Iterable[Path], allowed: _Roles | None = None
+) -> list[Match]:
     """Every hit for `pattern` across `paths`. No path is skipped, this module's own included.
 
     There used to be an exemption here, because this module spelled out the private names it
@@ -683,7 +745,7 @@ def _matches(pattern: re.Pattern[str], paths: Iterable[Path]) -> list[Match]:
     exemption unnecessary, and the exemption is gone rather than merely made exact, because an
     exact hole is still a hole.
     """
-    return [match for path in paths for match in _matches_in(pattern, path)]
+    return [match for path in paths for match in _matches_in(pattern, path, allowed)]
 
 
 def _hits(pattern: re.Pattern[str], paths: Iterable[Path]) -> list[str]:
@@ -721,7 +783,7 @@ _POODLE_RUN = "run-"
 _SDIST_MARKER = "PKG-INFO"
 
 
-def _why_this_tree_tracks_nothing() -> str | None:
+def _why_this_tree_tracks_nothing(root: Path | None = None) -> str | None:
     """The named reason this directory legitimately has no tracked files, or None.
 
     "Git said nothing" is deliberately not one of the reasons. It used to be the only one, and it
@@ -729,12 +791,19 @@ def _why_this_tree_tracks_nothing() -> str | None:
     container with no git on PATH, a directory whose `.git` was left behind by a copy. A guard
     that reports clean because it never ran is worse than no guard, because somebody trusts it.
     So the skip has to be able to say which known copy of the tree this is.
+
+    `root` defaults to this module's own `REPO_ROOT`. A sibling scan (this repo's other check that
+    reads the tree through `git ls-files` -- see tests/test_action_pin.py) takes the same question
+    about its own root, so the "which known copy is this" logic lives here once rather than twice:
+    this shape (a test running from mutmut's `mutants/`, a poodle run, or an unpacked sdist) has
+    already broken a test four separate times (see pyproject.toml's `[tool.mutmut]` comment).
     """
-    if REPO_ROOT.name == _MUTMUT_COPY:
+    root = REPO_ROOT if root is None else root
+    if root.name == _MUTMUT_COPY:
         return f"this tree is mutmut's copy of the repository, a {_MUTMUT_COPY!r} directory"
-    if REPO_ROOT.name.startswith(_POODLE_RUN) and REPO_ROOT.parent.name.startswith(_POODLE_COPY):
-        return f"this tree is a poodle run inside {REPO_ROOT.parent.name!r}"
-    if (REPO_ROOT / _SDIST_MARKER).is_file():
+    if root.name.startswith(_POODLE_RUN) and root.parent.name.startswith(_POODLE_COPY):
+        return f"this tree is a poodle run inside {root.parent.name!r}"
+    if (root / _SDIST_MARKER).is_file():
         return f"this tree is an unpacked source distribution (it has a {_SDIST_MARKER})"
     return None
 
@@ -745,18 +814,38 @@ def _tracked_files() -> list[Path]:
     `git ls-files` rather than a walk: a new directory is in scope the moment it is committed,
     and there is no ignore list here to fall out of date. Git failing raises instead of returning
     nothing, because "no answer" and "no files" are different facts and only one of them is safe.
+
+    An answer is kept for the rest of the pytest session, per root: a dozen checks read the same
+    list, and nothing in the suite commits a file. It is kept per session, not per process, as every
+    test cache of a result is (`template_cache.session_root`). A refusal is never kept, so each
+    check that meets one meets it from git itself. The one launch for this repository is booked as
+    work done once per process (`tests/launch_budget.py`), not against whichever check happened to
+    ask first, so the suite's launch count does not depend on which tests a process runs.
     """
+    key = (session_root(), REPO_ROOT)
+    if key in _TRACKED:
+        return list(_TRACKED[key])
+    once = REPO_ROOT == _REPOSITORY
     try:
-        out = subprocess.run(
-            ["git", "ls-files", "-z"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
+        with COUNTER.once_per_process("git ls-files of this repository") if once else nullcontext():
+            out = subprocess.run(
+                ["git", "ls-files", "-z"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         raise _GitCannotAnswer(str(exc)) from exc
-    return [REPO_ROOT / name for name in out.split("\0") if name]
+    _TRACKED[key] = [REPO_ROOT / name for name in out.split("\0") if name]
+    return list(_TRACKED[key])
+
+
+#: `_tracked_files`'s answers so far, by pytest session and the root git was asked about.
+_TRACKED: dict[tuple[Path, Path], list[Path]] = {}
+#: The repository itself, before any test points `REPO_ROOT` at a throwaway tree.
+_REPOSITORY = REPO_ROOT
 
 
 def _scan_targets() -> list[Path]:
@@ -873,25 +962,100 @@ def _identity_pattern(name: str) -> re.Pattern[str]:
     return re.compile(rf"\b{re.escape(name)}\b", re.IGNORECASE)
 
 
+def _git_identity() -> tuple[str, str]:
+    """This checkout's `user.name` and the owner in its `origin` URL, each empty when unset.
+
+    One `git config` launch for both, because the suite's launch ratchet counts every process.
+    """
+    listing = subprocess.run(
+        ["git", "config", "--get-regexp", r"^(user\.name|remote\.origin\.url)$"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    ).stdout
+    return _read_identity(listing)
+
+
+_REMOTE_OWNER = re.compile(r"github\.com[:/](?P<owner>[^/\s]+)/", re.IGNORECASE)
+
+
+def _read_identity(listing: str) -> tuple[str, str]:
+    """The name and the origin's GitHub owner out of `git config --get-regexp` output."""
+    name = owner = ""
+    for line in listing.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "user.name":
+            name = value.strip()
+        elif key == "remote.origin.url":
+            found = _REMOTE_OWNER.search(value)
+            owner = found.group("owner") if found else ""
+    return name, owner
+
+
+def _public_roles(name: str) -> _Roles:
+    """The places a GitHub owner's name is public on purpose, so repeating it there leaks nothing.
+
+    When the local git name is also the owner of this repository, it is already in the repository's
+    own URL, so a file that spells the owner path, an `@` mention, the owner cell of a publisher
+    table, the copyright holder or the package author says nothing the URL does not. Every other
+    place the name turns up is still a hit.
+    """
+    n = re.escape(name)
+    # A GitHub name is letters, digits and hyphens, so a role's own word ends where neither
+    # follows: `widgeteer-fork` and `mygithub.com` are someone else's, and hide nothing.
+    end = r"(?![\w-])"
+
+    def roles(start: str, mention_start: str) -> re.Pattern[str]:
+        return re.compile(
+            "|".join(
+                (
+                    # An owner path: `<owner>/<repo>`, `repos/<owner>/<repo>`. Its guard stays even
+                    # where it opens a line, because a path broken after `/` reads on as one path.
+                    rf"(?<![\w./~\\-]){n}/",
+                    rf"{start}(?:github\.com[:/]|raw\.githubusercontent\.\w+/|repos/){n}{end}",
+                    # A mention, as CODEOWNERS and the maintainer role write it. Never the domain
+                    # of an email address, whose `@` follows a character a local part is made of.
+                    rf"{mention_start}@{n}{end}",
+                    rf"(?:\(c\)|©|{start}copyright)\s*\d{{4}}\s+{n}{end}",  # the copyright holder
+                    rf"{start}owner\b[\s|`]*(?:{n}{end}[\s|`]*)+",  # a publisher table's owner row
+                    rf'{start}authors\s*=\s*\[\{{\s*name\s*=\s*"{n}"',  # the pyproject author
+                )
+            ),
+            re.IGNORECASE,
+        )
+
+    # Opening its source line, a role has nothing of that line before it for a guard to read.
+    return _Roles(
+        anywhere=roles(start=r"(?<![\w-])", mention_start=r"(?<![\w.%+-])"),
+        at_line_start=roles(start="", mention_start=""),
+    )
+
+
+def _identity_hits(name: str, owner: str, paths: Iterable[Path]) -> list[str]:
+    """Every tracked line that holds `name`, except the owner's public roles when `name` is it."""
+    pattern = _identity_pattern(name)
+    public = _public_roles(name) if name.lower() == owner.lower() else None
+    return [str(match) for match in _matches(pattern, paths, public)]
+
+
 def test_no_tracked_file_repeats_the_local_git_identity() -> None:
     """The name on your commits is the one you are most likely to paste into a file by accident.
 
     Read off `git config` rather than written down here, for two reasons: this file would
     otherwise contain the very name it is trying to keep out of the tree, and a check derived
     from the local identity protects whoever is working in the clone rather than one person.
+
+    A maintainer whose git name is also the GitHub owner of this repository has that name in the
+    repository's own URLs, so those roles are let through (see `_public_roles`) and nothing else.
     """
     targets = _scan_targets()  # fail or skip early, before asking git for an identity
-    name = subprocess.run(
-        ["git", "config", "user.name"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    name, owner = _git_identity()
     if _is_too_generic(name):
         pytest.skip(f"local git identity {name!r} is absent or too generic to search for")
 
-    hits = _hits(_identity_pattern(name), targets)
+    hits = _identity_hits(name, owner, targets)
     assert not hits, (
         f"these tracked lines contain the name on your commits ({name!r}):\n"
         + "\n".join(hits)
@@ -1271,7 +1435,8 @@ def test_git_ignores_a_private_word_list_dropped_into_this_tree() -> None:
         ["git", "check-ignore", "private-terms.txt", "docs/my-private-terms.txt"],
         cwd=REPO_ROOT,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert ignored.stdout.split() == ["private-terms.txt", "docs/my-private-terms.txt"], (
@@ -1923,3 +2088,262 @@ def test_an_address_on_a_real_host_is_a_hit_in_a_tracked_file(tree: Path) -> Non
     found = [m.matched for m in _matches(_EMAIL, [planted])]
     assert found == [_ADDRESS_ON_A_REAL_HOST]
     assert not _is_a_documentation_address(found[0])
+
+
+def test_the_tracked_file_list_is_kept_for_one_pytest_session_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mutmut runs several pytest sessions in one process, and every test cache lasts one."""
+    import template_cache
+
+    asked: list[object] = []
+
+    def ls_files(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        asked.append(args)
+        return subprocess.CompletedProcess([], 0, "a.txt\0", "")
+
+    monkeypatch.setattr(_MODULE, "_TRACKED", {})
+    monkeypatch.setattr(subprocess, "run", ls_files)
+    listed = "a.txt"  # a name, not a file this test reads
+    assert _tracked_files() == _tracked_files() == [REPO_ROOT / listed]
+    assert len(asked) == 1, "within a session the list is asked for once"
+    monkeypatch.setattr(template_cache, "_TEMPLATE_ROOT", [tmp_path])  # what a new session does
+    _tracked_files()
+    assert len(asked) == 2, "a new session asks git again"
+
+
+# The owner's public roles: a git name that is also this repository's GitHub owner is let through
+# where it is the owner and nowhere else.
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "see https://github.com/widgeteer/gizmo for the source",
+        "gh api repos/Widgeteer/gizmo/branches/main",
+        'url = "https://raw.githubusercontent.com/widgeteer/gizmo/v1/a.png"',
+        "- uses: widgeteer/gizmo@v1",
+        "* @Widgeteer",
+        "Copyright (c) 2026 Widgeteer",
+        "Copyright 2026 widgeteer",
+        "\u00a9 2026 widgeteer.",
+        "| Owner | `widgeteer` | `widgeteer` |",
+        'authors = [{ name = "widgeteer" }]',
+        "https://github.com/widgeteer",
+        "ssh: GITHUB.com:widgeteer",
+        "(@widgeteer)",
+        "@widgeteer opened it",
+        "thanks, @widgeteer.",
+        "see gist.github.com/widgeteer",
+        "remote " + _spelled("git", "@github.com:widgeteer/gizmo.git"),
+        "https://api.github.com/repos/widgeteer",
+    ],
+)
+def test_the_owners_public_roles_are_not_a_hit(tree: Path, line: str) -> None:
+    planted = _plant(tree, "docs/where.md", line + "\n")
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ask the repository owner\nwidgeteer/gizmo is where it lives\n",
+        "Copyright 2026\nwidgeteer/gizmo is where it lives\n",
+        "| Owner |\n@widgeteer reviews it\n",
+        # A line ending in `-`, `/`, `\` or `~` closes up onto the next one, and a role's start
+        # guard must not read that character, which is the line before's.
+        "---\nCopyright 2026 widgeteer\n",
+        "---\n@widgeteer reviews it\n",
+        "see the docs at a-\ngithub.com/widgeteer/gizmo\n",
+        "path/\n@widgeteer\n",
+    ],
+)
+def test_a_role_opening_a_line_is_allowed_after_one_that_ran_over(tree: Path, text: str) -> None:
+    planted = _plant(tree, "docs/where.md", text)
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "---\nun-copyright 2026 widgeteer\n",
+        "---\nmygithub.com/widgeteer/gizmo\n",
+        _spelled("---\nwrite to me", "@widgeteer.com for access\n"),
+        "---\nthe co-owner widgeteer\n",
+        # An owner path keeps its guard even opening a line: a path broken after `/` reads on as
+        # one path, so this is a folder named for a person, not an owner.
+        "see docs/\nwidgeteer/notes\n",
+    ],
+)
+def test_a_lookalike_after_a_closed_up_line_break_is_still_a_hit(tree: Path, text: str) -> None:
+    planted = _plant(tree, "docs/where.md", text)
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) != []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "thanks to Widgeteer for the idea",
+        "the branch was widgeteer-fixes-the-thing",
+        "the checkout is at " + _spelled("/ho", "me/", "widgeteer/gizmo"),
+        "see github.com/widgeteer/gizmo and also Widgeteer",
+        "Copyright (c) 2026 Widgeteer and Widgeteer",
+        "contact widgeteer",
+        "owner widgeteer wrote this, Widgeteer says",
+        "see my-widgeteer/gizmo",
+        "see ~widgeteer/gizmo",
+        "see a.widgeteer/gizmo",
+        "see dir\\widgeteer/gizmo",
+        "see myrepos/widgeteer",
+        "Copyright (c) 12 widgeteer",
+        "the downer widgeteer",
+        "uncopyright 2026 widgeteer",
+        "xcopyright 2026 Widgeteer says",
+        'coauthors = [{ name = "widgeteer" }]',
+        _spelled("write to me", "@widgeteer.com for access"),
+        _spelled("contact: ops", "@Widgeteer.dev"),
+        _spelled("mail x.", "@widgeteer.com"),
+        _spelled("mail x%", "@widgeteer.com"),
+        _spelled("mail x+", "@widgeteer.com"),
+        _spelled("mail x-", "@widgeteer.com"),
+        _spelled("mail x_", "@widgeteer.com"),
+        "cc @widgeteer-bot",
+        "see mygithub.com/widgeteer/gizmo",
+        "see my-github.com/widgeteer",
+        "see xraw.githubusercontent.com/widgeteer",
+        "see my-repos/widgeteer",
+        "see github.com/widgeteer-fork/gizmo",
+        "gh api repos/widgeteer-fork/gizmo",
+        "Copyright 2026 widgeteer-labs",
+        "un-copyright 2026 widgeteer",
+        "| Owner | `widgeteer-fork` |",
+        "the co-owner widgeteer",
+        'co-authors = [{ name = "widgeteer" }]',
+    ],
+)
+def test_the_name_anywhere_else_is_still_a_hit(tree: Path, line: str) -> None:
+    planted = _plant(tree, "docs/where.md", line + "\n")
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) != []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "thanks to Widgeteer/Alice for the idea\n",
+        "ask widgeteer/ the maintainer\n",
+        "the owner widgeteer said\n",
+        "un-\ncopyright 2026 widgeteer\n",
+        _spelled("write to jane.doe\n", "@widgeteer.example for access\n"),
+    ],
+)
+def test_the_accepted_edges_are_not_a_hit(tree: Path, text: str) -> None:
+    """Four named limits of the roles, accepted on purpose and pinned here.
+
+    A slash after the name reads as an owner path, a prose "owner" before the name reads as a
+    publisher table's owner row, and a hyphenated line join can make a lookalike prefix read as
+    the copyright role. An email address wrapped right before its `@` reads as a mention,
+    because the guard in front of the `@` reads only its own line. None of these is a bug the
+    roles hide by accident. If a later change tightens one, this test fails, and the change is
+    then a deliberate one.
+    """
+    planted = _plant(tree, "docs/where.md", text)
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ask the repository owner\nWidgeteer before you cut a release\n",
+        "# Ask the owner\n# Widgeteer knows why this is here\n",
+        "Copyright 2026\nWidgeteer wrote this part\n",
+        "| Owner | `widgeteer` |\nWidgeteer set this up by hand\n",
+    ],
+)
+def test_a_name_opening_a_line_is_not_hidden_by_a_role_on_the_line_before(
+    tree: Path, text: str
+) -> None:
+    planted = _plant(tree, "docs/where.md", text)
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) != []
+
+
+def test_invisible_char_in_owner_name_is_still_a_hit(tree: Path) -> None:
+    planted = _plant(tree, "docs/where.md", "thanks to Widge\u200bteer for the idea\n")
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) != []
+
+
+def test_invisible_char_name_beside_an_owner_role_is_still_a_hit(tree: Path) -> None:
+    planted = _plant(tree, "docs/where.md", "@widgeteer and Widge\u200bteer\n")
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) != []
+
+
+def test_wrapped_owner_name_is_still_a_hit(tree: Path) -> None:
+    planted = _plant(tree, "docs/where.md", "thanks to wid-\ngeteer for the idea\n")
+    assert _identity_hits("wid-geteer", "wid-geteer", [planted]) != []
+
+
+def test_wrapped_name_beside_an_owner_role_is_still_a_hit(tree: Path) -> None:
+    planted = _plant(tree, "docs/where.md", "@wid-geteer wid-\ngeteer\n")
+    assert _identity_hits("wid-geteer", "wid-geteer", [planted]) != []
+
+
+def test_a_name_that_only_overlaps_an_owner_role_is_still_a_hit(tree: Path) -> None:
+    planted = _plant(tree, "docs/where.md", "x x x/\n")
+    assert _identity_hits("x x", "x x", [planted]) != []
+
+
+def test_the_name_in_a_file_name_is_a_hit_even_for_the_owner(tree: Path) -> None:
+    planted = _plant(tree, "docs/widgeteer-notes.md", "nothing here\n")
+    assert _identity_hits("Widgeteer", "widgeteer", [planted]) == [
+        "  docs/widgeteer-notes.md: the file name itself  <- matched 'widgeteer'"
+    ]
+
+
+@pytest.mark.parametrize("owner", ["", "someone-else"])
+def test_an_owner_path_is_a_hit_when_the_name_is_not_the_owner(tree: Path, owner: str) -> None:
+    planted = _plant(tree, "docs/where.md", "see https://github.com/widgeteer/gizmo\n")
+    assert len(_identity_hits("Widgeteer", owner, [planted])) == 1
+
+
+@pytest.mark.parametrize(
+    ("listing", "expected"),
+    [
+        (
+            "user.name Some Body\nremote.origin.url https://github.com/Widgeteer/gizmo.git\n",
+            ("Some Body", "Widgeteer"),
+        ),
+        (
+            "remote.origin.url " + _spelled("git", "@github.com:Widgeteer/gizmo.git"),
+            ("", "Widgeteer"),
+        ),
+        (
+            "user.name Widgeteer\nremote.origin.url https://example.com/Widgeteer/gizmo.git\n",
+            ("Widgeteer", ""),
+        ),
+        ("user.name Widgeteer\n", ("Widgeteer", "")),
+        ("user.name Some Body  \n", ("Some Body", "")),
+        ("remote.origin.url https://GitHub.com/Widgeteer/gizmo.git\n", ("", "Widgeteer")),
+        ("remote.origin.url https://github.com//gizmo.git\n", ("", "")),
+        ("", ("", "")),
+    ],
+)
+def test_the_name_and_owner_are_read_from_git_config(
+    listing: str, expected: tuple[str, str]
+) -> None:
+    assert _read_identity(listing) == expected
+
+
+def test_a_name_with_regex_characters_is_matched_literally(tree: Path) -> None:
+    planted = _plant(tree, "docs/where.md", "see https://github.com/wid[get/x\n")
+    assert _identity_hits("Wid[get", "wid[get", [planted]) == []
+
+
+def test_the_test_lets_the_owner_path_through_only_for_the_owner(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    planted = _plant(tree, "docs/where.md", "see https://github.com/widgeteer/gizmo\n")
+    monkeypatch.setattr(_MODULE, "_scan_targets", lambda: [planted])
+    monkeypatch.setattr(_MODULE, "_git_identity", lambda: ("Widgeteer", "widgeteer"))
+    test_no_tracked_file_repeats_the_local_git_identity()
+    monkeypatch.setattr(_MODULE, "_git_identity", lambda: ("Widgeteer", "someone-else"))
+    with pytest.raises(AssertionError):
+        test_no_tracked_file_repeats_the_local_git_identity()

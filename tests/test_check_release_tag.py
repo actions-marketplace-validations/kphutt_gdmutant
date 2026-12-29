@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import copy_of_template
 
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_release_tag.py"
 _spec = importlib.util.spec_from_file_location("check_release_tag", _SCRIPT)
@@ -68,8 +69,101 @@ def test_main_fails_on_a_mismatched_tag() -> None:
     assert check_release_tag.main(["check_release_tag.py", "v999.999.999"]) == 1
 
 
-def test_main_succeeds_on_the_packaged_version() -> None:
+def test_main_succeeds_on_the_packaged_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Focused on the tag/version match `main` also performs, so the changelog half is stubbed out
+    with a heading that already satisfies it. The real repo's CHANGELOG.md is mid-development
+    (an `## [Unreleased]` section above the packaged version's own dated entry), which is a real
+    and expected state between releases, not a fixture the tag-match assertion should depend on.
+    """
     version = check_release_tag.packaged_version()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(f"## [{version}] - 2026-09-25\n", encoding="utf-8")
+    monkeypatch.setattr(check_release_tag, "CHANGELOG", changelog)
+    assert check_release_tag.main(["check_release_tag.py", f"v{version}"]) == 0
+
+
+# --- The changelog-was-dated guard ---------------------------------------------------------------
+# docs/releasing.md's step 2 says to rename CHANGELOG.md's `## [Unreleased]` heading to
+# `## [X.Y.Z] - YYYY-MM-DD` before tagging, and used to admit "nothing automates this and no check
+# enforces it". Miss it and the tag ships a changelog that still calls the released version
+# unreleased. This lives next to the version-tag guard above, on the same script, because both
+# workflows that call it (release.yml and publish.yml) already run it with the tag as their one
+# argument, so extending it here reaches both call sites with no workflow-file change at all.
+
+
+def test_changelog_matching_version_and_date_is_accepted(tmp_path: Path) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [1.2.3] - 2026-09-25\n\n### Added\n\n- a thing\n", encoding="utf-8")
+    assert check_release_tag.changelog_problem("1.2.3", changelog) is None
+
+
+def test_changelog_still_unreleased_is_rejected(tmp_path: Path) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n\n### Added\n\n- a thing\n", encoding="utf-8")
+    problem = check_release_tag.changelog_problem("1.2.3", changelog)
+    assert problem is not None
+    assert "Unreleased" in problem
+
+
+def test_changelog_wrong_version_is_rejected(tmp_path: Path) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [1.2.4] - 2026-09-25\n", encoding="utf-8")
+    problem = check_release_tag.changelog_problem("1.2.3", changelog)
+    assert problem is not None
+    assert "1.2.3" in problem and "1.2.4" in problem
+
+
+def test_changelog_with_no_date_is_rejected(tmp_path: Path) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [1.2.3]\n\n### Added\n\n- a thing\n", encoding="utf-8")
+    problem = check_release_tag.changelog_problem("1.2.3", changelog)
+    assert problem is not None
+    assert "1.2.3" in problem
+
+
+def test_changelog_with_an_unparseable_date_is_rejected(tmp_path: Path) -> None:
+    """A trailing date-shaped string that isn't ISO (`YYYY-MM-DD`) must not be waved through."""
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [1.2.3] - Sept 25, 2026\n", encoding="utf-8")
+    problem = check_release_tag.changelog_problem("1.2.3", changelog)
+    assert problem is not None
+
+
+def test_changelog_that_cannot_be_read_fails_loudly(tmp_path: Path) -> None:
+    """A missing file must be an explicit error, never a silent pass."""
+    missing = tmp_path / "does-not-exist.md"
+    problem = check_release_tag.changelog_problem("1.2.3", missing)
+    assert problem is not None
+    assert "1.2.3" not in problem or "read" in problem.lower()
+
+
+def test_changelog_with_no_heading_at_all_is_rejected(tmp_path: Path) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("# Changelog\n\nnothing here yet\n", encoding="utf-8")
+    problem = check_release_tag.changelog_problem("1.2.3", changelog)
+    assert problem is not None
+
+
+def test_main_fails_when_the_changelog_is_still_unreleased(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end through `main`, the same entry point release.yml and publish.yml both call."""
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(check_release_tag, "CHANGELOG", changelog)
+    version = check_release_tag.packaged_version()
+    assert check_release_tag.main(["check_release_tag.py", f"v{version}"]) == 1
+
+
+def test_main_succeeds_when_the_changelog_is_dated_for_the_packaged_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    version = check_release_tag.packaged_version()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(f"## [{version}] - 2026-09-25\n", encoding="utf-8")
+    monkeypatch.setattr(check_release_tag, "CHANGELOG", changelog)
     assert check_release_tag.main(["check_release_tag.py", f"v{version}"]) == 0
 
 
@@ -211,36 +305,55 @@ def _scratch_repo(tmp_path: Path) -> tuple[Path, str, str]:
     """A clone whose `origin` has one commit on main, plus a second commit that never reached it.
 
     Returns the working clone and the two commit SHAs (on-main, off-main).
+
+    Built once per test run and copied into each test's own `tmp_path` (`copy_of_template` in
+    conftest.py). Building it takes about a dozen git launches, and a mutation sweep runs this file
+    once per surviving mutant. `origin` is added by a relative path, so each copied clone fetches
+    from its own copied origin, never from the template's.
     """
-    origin = tmp_path / "origin.git"
-    subprocess.run(
-        ["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True
-    )
 
-    work = tmp_path / "work"
-    subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
-    _git("config", "user.email", "t@example.invalid", cwd=work)
-    _git("config", "user.name", "test", cwd=work)
-    _git("remote", "add", "origin", str(origin), cwd=work)
+    def build(root: Path) -> tuple[str, str]:
+        origin = root / "origin.git"
+        subprocess.run(
+            ["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True
+        )
 
-    (work / "f.txt").write_text("on main\n", encoding="utf-8")
-    _git("add", "f.txt", cwd=work)
-    _git("commit", "-m", "on main", cwd=work)
-    _git("push", "origin", "main", cwd=work)
-    on_main = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
-    ).stdout.strip()
+        work = root / "work"
+        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        _git("config", "user.email", "t@example.invalid", cwd=work)
+        _git("config", "user.name", "test", cwd=work)
+        _git("remote", "add", "origin", "../origin.git", cwd=work)
 
-    # A commit that exists only on a side branch — exactly the shape of a tag pushed at an
-    # unreviewed commit, which is what the guard has to refuse.
-    _git("checkout", "-b", "side", cwd=work)
-    (work / "f.txt").write_text("off main\n", encoding="utf-8")
-    _git("commit", "-am", "off main", cwd=work)
-    off_main = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
-    ).stdout.strip()
+        (work / "f.txt").write_text("on main\n", encoding="utf-8")
+        _git("add", "f.txt", cwd=work)
+        _git("commit", "-m", "on main", cwd=work)
+        _git("push", "origin", "main", cwd=work)
+        on_main = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=work,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        ).stdout.strip()
 
-    return work, on_main, off_main
+        # A commit that exists only on a side branch — exactly the shape of a tag pushed at an
+        # unreviewed commit, which is what the guard has to refuse.
+        _git("checkout", "-b", "side", cwd=work)
+        (work / "f.txt").write_text("off main\n", encoding="utf-8")
+        _git("commit", "-am", "off main", cwd=work)
+        off_main = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=work,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        ).stdout.strip()
+        return on_main, off_main
+
+    on_main, off_main = copy_of_template(tmp_path, "test_check_release_tag scratch repo", build)
+    return tmp_path / "work", on_main, off_main
 
 
 def _usable_bash() -> str | None:
@@ -260,7 +373,8 @@ def _usable_bash() -> str | None:
         probe = subprocess.run(
             [bash, "--noprofile", "--norc", "-c", "printf ok"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
     except (OSError, subprocess.SubprocessError):  # pragma: no cover - platform-dependent
@@ -293,7 +407,8 @@ def _run_guard(workflow: str, work: Path, commit: str) -> subprocess.CompletedPr
         input=_guard_script(workflow),
         cwd=work,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         # A dummy value for whichever tag/ref var this workflow's guard names in its error message,
         # plus a placeholder GH_TOKEN: both guards' fetch now authenticates via an extraheader
         # scoped to exactly https://github.com/ (see release.yml/publish.yml's own comments), which

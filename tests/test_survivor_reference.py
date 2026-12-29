@@ -9,12 +9,15 @@ the same prose, so this test is the thing that keeps them one fact: edit
 import re
 from pathlib import Path
 
-from gdmutant.adapters.gdscript import find_sites
+from markdown_headings import headings
+
+from gdmutant.adapters.gdscript import find_sites, generate_mutants
 from gdmutant.engine.explain import ENUM_SECTION, context_section, doc_url
 from gdmutant.engine.operators import COMPARISON, NUMERIC
 from gdmutant.engine.survivor_reference import SURVIVOR_REFERENCE
 
 PAGE = Path(__file__).resolve().parent.parent / "docs" / "survivors" / "README.md"
+GUIDE = PAGE.parent.parent / "gdmutant-guide.md"
 
 
 def _body(operator: str, label: str) -> str:
@@ -95,12 +98,15 @@ def test_the_comparison_entry_covers_the_equality_swaps_it_is_used_for() -> None
     assert "`==`" in body and "`!=`" in body
 
 
-def test_the_numeric_entry_says_integer_because_that_is_all_that_is_mutated() -> None:
-    # A reader with a float bound would otherwise believe it is covered.
+def test_the_numeric_entry_covers_every_literal_form_the_operator_mutates() -> None:
+    # The entry used to tell a reader that a float, hex or separated literal produced no mutant.
+    # That was true, and it is the gap that got closed, so the disclosure had to go with it: a stale
+    # limitation is worse than none, because it sends someone to widen a test already covered.
     for literal in ("0.5", "2.5", "0xFF", "1_000"):
-        assert NUMERIC.replacements(literal) == (), literal
+        assert NUMERIC.replacements(literal) != (), literal
     body = _body("numeric", "The change")
-    assert "integer literal" in body
+    assert "floats" in body and "hex" in body
+    assert "no mutant" not in body
 
 
 def test_the_enum_entry_is_as_wide_as_the_router_that_sends_mutants_to_it() -> None:
@@ -126,3 +132,63 @@ def test_the_exclusions_umbrella_describes_the_inert_shape_as_well_as_the_invali
     assert [site.token for site in find_sites(dead_initializer_mutant)] == ["5"]
     umbrella = PAGE.read_text(encoding="utf-8").split("### What is never generated")[1]
     assert "inert" in umbrella.split("\n## ")[0]
+
+
+#: The lifecycle boilerplate candidates the page lists, each checked for automatic suppression.
+BOILERPLATE_CANDIDATES = {
+    "`_notification`",
+    "`_base = null`",
+    "default-parameter constants on `_init`",
+    "default-parameter constants on helpers",
+}
+#: One small script holding every candidate shape above.
+BOILERPLATE_SCRIPT = (
+    "var _base = null\n"
+    "func _init(size = 4):\n\t_base = size\n"
+    "func _notification(what):\n\tif what == NOTIFICATION_PREDELETE:\n\t\t_base = null\n"
+    "func helper(step = 1, on = true):\n\treturn step if on else 0\n"
+)
+
+
+def test_every_boilerplate_candidate_is_listed_and_none_is_suppressed_without_a_rule() -> None:
+    # ADR-0031 section 2: a rule may suppress a mutant only with a cited documentation page, and
+    # each candidate is listed either way. No rule exists, so the page must list every candidate as
+    # not suppressed, with what was searched, and the generator must leave all of them in the score.
+    text = PAGE.read_text(encoding="utf-8")
+    # Above the first `##`, so the operator sections' parser above never reads it as one of them.
+    assert text.index("### Lifecycle boilerplate") < text.index("\n## ")
+    section = text.split("### Lifecycle boilerplate")[1].split("\n#")[0]
+    assert "Web searches for a mutation tool" in section
+    entries = re.findall(r"^- \*\*(.+?): (.+?)\.\*\*(.*?)(?=^- |\Z)", section, flags=re.M | re.S)
+    assert sorted(name for _, name, _ in entries) == sorted(BOILERPLATE_CANDIDATES)
+    for outcome, name, body in entries:
+        assert outcome == "Not suppressed", name
+        assert "Searched:" in body and "https://docs.godotengine.org/" in body, name
+    mutants = generate_mutants("boilerplate.gd", BOILERPLATE_SCRIPT)
+    # A mutant on each shape: `_init`'s default, `_notification`, `_base = null`, a helper default.
+    made = {(m.span.line, m.operator_id, m.original) for m in mutants}
+    assert made >= {
+        (2, "numeric", "4"),
+        (5, "comparison", "=="),
+        (6, "statement-deletion", "_base = null"),
+        (7, "numeric", "1"),
+        (7, "constant", "true"),
+    }
+    assert [m for m in mutants if m.ignore_reason is not None] == []
+
+
+def test_the_page_is_titled_as_the_readme_links_it() -> None:
+    # The README links this page as the survivor reference three times, so a reader who follows
+    # one lands on a page with that name.
+    assert headings(PAGE.read_text(encoding="utf-8"))[0] == (1, "Survivor reference")
+
+
+def test_the_guide_and_the_page_both_say_per_file_reports_no_coverage() -> None:
+    # `--coverage-analysis per-file` skips a mutant no test reaches, the same as `all` (the guide's
+    # Coverage analysis section). The guide's Output schema and this page's "The score" are twins
+    # of that one claim, so each must name both settings.
+    guide = " ".join(GUIDE.read_text(encoding="utf-8").split())
+    page = " ".join(PAGE.read_text(encoding="utf-8").split())
+    both = "`--coverage-analysis all` or `per-file`"
+    assert f"only with {both}, `NoCoverage`" in guide
+    assert f"No coverage appears only with {both}:" in page

@@ -1,18 +1,23 @@
-"""Tests for the reporter (console summary + Stryker JSON)."""
+"""Tests for the reporter (console summary + mutation-testing-elements JSON)."""
 
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from gdmutant.engine.explain import ASSERT_SECTION, ENUM_SECTION, doc_url, render_survivor
 from gdmutant.engine.loop import MutantOutcome, MutationRun, Verdict
 from gdmutant.engine.mutants import Mutant
 from gdmutant.engine.report import (
+    _code_span,
     all_survived_warning,
     console_summary,
     html_report,
     job_summary_markdown,
     stryker_report,
+    unreached_survivors_pointer,
 )
 from gdmutant.engine.spans import Span
 
@@ -53,9 +58,9 @@ def test_stryker_report_status_mapping() -> None:
     assert [m["status"] for m in mutants] == ["Killed", "Survived", "CompileError", "RuntimeError"]
 
 
-def test_timeout_maps_to_stryker_timeout_and_counts_as_detected() -> None:
-    # A timeout is a detection: it renders as Stryker "Timeout" and is counted toward the score like
-    # a kill (Stryker convention), not excluded like invalid/error.
+def test_timeout_maps_to_timeout_status_and_counts_as_detected() -> None:
+    # A timeout is a detection: it renders as "Timeout" and is counted toward the score like
+    # a kill (the schema's convention), not excluded like invalid/error.
     run = MutationRun(
         (
             MutantOutcome(
@@ -77,8 +82,39 @@ def test_timeout_maps_to_stryker_timeout_and_counts_as_detected() -> None:
     assert "timeout:  1  (counted as killed)" in console_summary(run)
 
 
-def test_ignored_maps_to_stryker_ignored_with_reason_and_excluded_from_score() -> None:
-    # An ignored mutant renders as Stryker "Ignored" and carries its reason as statusReason (omitted
+def test_an_errored_mutant_carries_why_as_its_status_reason() -> None:
+    run = MutationRun(
+        (
+            MutantOutcome(
+                Mutant("f.gd", Span(2, 9, 2, 10), "comparison", ">", ">="),
+                Verdict.ERROR,
+                error="GdUnit4 wrote no report",
+            ),
+            MutantOutcome(Mutant("f.gd", Span(2, 13, 2, 14), "numeric", "0", "1"), Verdict.ERROR),
+        )
+    )
+    mutants = stryker_report(run, "f.gd", _SRC, "gdscript")["files"]["f.gd"]["mutants"]
+    assert mutants[0]["status"] == "RuntimeError"
+    assert mutants[0]["statusReason"] == "GdUnit4 wrote no report"
+    assert "statusReason" not in mutants[1]
+
+
+def test_a_timeout_says_when_it_was_stopped_for_its_memory() -> None:
+    mutant = Mutant("f.gd", Span(2, 9, 2, 10), "comparison", ">", ">=")
+    run = MutationRun(
+        (
+            MutantOutcome(mutant, Verdict.TIMEOUT, error="Stopped at 3.0 GiB of memory."),
+            MutantOutcome(mutant, Verdict.TIMEOUT),
+        )
+    )
+    mutants = stryker_report(run, "f.gd", _SRC, "gdscript")["files"]["f.gd"]["mutants"]
+    assert [m["status"] for m in mutants] == ["Timeout", "Timeout"]
+    assert mutants[0]["statusReason"] == "Stopped at 3.0 GiB of memory."
+    assert "statusReason" not in mutants[1]
+
+
+def test_ignored_maps_to_ignored_status_with_reason_and_excluded_from_score() -> None:
+    # An ignored mutant renders as "Ignored" and carries its reason as statusReason (omitted
     # when the reason is empty); it's excluded from the score like invalid/error.
     run = MutationRun(
         (
@@ -120,7 +156,7 @@ def test_report_json_survivor_carries_the_gap_risk_start_narrative() -> None:
         "Your tests can't tell 'needs both' from 'needs either.' A change that loosens or tightens "
         "this guard would pass every test."
         "\n\n"
-        "Add a test where exactly one side is true and the other false, and assert the outcome."
+        "Add a test where exactly one of `a > b` and `a < b` is true, and assert the outcome."
     )
 
 
@@ -219,8 +255,21 @@ def test_readme_shows_the_current_console_format_not_the_retired_one() -> None:
     # the example and is pinned EQUIVALENT by tests/test_selftest_live.py, so its `start` line sent
     # readers to write a test that passes under the mutant. This one is a real coverage gap.
     src = (repo / "corpus" / "turn_order.gd").read_text(encoding="utf-8").splitlines()
-    m = Mutant(r"corpus\turn_order.gd", Span(27, 15, 27, 18), "boolean", "and", "or")
+    # The path is built from `Path`, not a hardcoded separator: the renderer POSIX-normalizes it, so
+    # the README shows one form on every OS and this stays satisfiable on Windows and POSIX alike.
+    m = Mutant(str(Path("corpus") / "turn_order.gd"), Span(27, 15, 27, 18), "boolean", "and", "or")
     assert "\n".join(render_survivor(m, src)) in readme
+    # The transcript's tail after that block: the closing rule, the unreached-survivors pointer a
+    # coverage-off run prints, then "Results". Built from the code, so a reworded or moved pointer
+    # fails here until the README follows. The README's run has survivors and coverage off.
+    run = MutationRun((MutantOutcome(m, Verdict.SURVIVED),))
+    pointer = unreached_survivors_pointer(run)
+    assert pointer is not None
+    rule = render_survivor(m, src)[-1]
+    assert rule.startswith("─")
+    tail = f"{rule}\n\n{pointer}\n\nResults\n"
+    assert tail in readme
+    assert tail in console_summary(run)
 
 
 def test_console_summary_wraps_each_survivor_block_exactly() -> None:
@@ -276,6 +325,17 @@ def test_job_summary_markdown_survives_a_form_feed_earlier_in_the_file(tmp_path:
     markdown = job_summary_markdown(MutationRun((MutantOutcome(mutant, Verdict.SURVIVED),)))
     assert "if x > y:" in markdown
     assert "func foo(x, y):\n```" not in markdown  # not shown as the (wrong) mutated line
+
+
+def test_the_first_line_of_a_file_with_a_byte_order_mark_is_shown_without_it(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "example.gd"
+    path.write_bytes(b"\xef\xbb\xbfvar a = b > c\n")
+    mutant = Mutant(str(path), Span(1, 11, 1, 12), "comparison", ">", ">=")
+    out = console_summary(MutationRun((MutantOutcome(mutant, Verdict.SURVIVED),)))
+    assert "1 | var a = b > c" in out
+    assert "\ufeff" not in out
 
 
 def test_console_summary_start_never_suggests_an_assertion_value() -> None:
@@ -335,6 +395,28 @@ def test_all_survived_warning_fires_when_baseline_passed_and_every_mutant_surviv
     assert "--tests" in warning  # points at the fix
 
 
+def test_all_survived_warning_names_the_file_with_the_same_posix_path_as_the_survivors(
+    tmp_path: Path,
+) -> None:
+    """The warning prints beside the survivor blocks, so it must render the path the same way.
+
+    The survivor blocks, per-file scores and job summary were POSIX-normalized, and this warning was
+    missed: a Windows run named one file with backslashes in the warning and with forward slashes
+    in the survivor list directly under it. Built with `Path`, like the three-surfaces test below,
+    because a literal backslash is an ordinary filename character on POSIX and would prove nothing
+    there.
+    """
+    path = tmp_path / "sub" / "a.gd"
+    run = MutationRun((_survivor(str(path), 9), _survivor(str(path), 15)))
+    warning = all_survived_warning(run)
+    assert warning is not None
+    expected = path.as_posix()
+    assert expected in warning
+    assert expected in "\n".join(render_survivor(run.survivors[0], None))
+    if str(path) != expected:
+        assert str(path) not in warning
+
+
 def test_all_survived_warning_silent_when_a_mutant_was_detected() -> None:
     # One kill means a test does reach this file — not the vacuous case, so no warning (option A
     # only catches a *total* miss; a partial miss is a weak suite reported honestly).
@@ -373,7 +455,7 @@ def test_all_survived_warning_ignores_unscored_verdicts() -> None:
 
 def test_html_report_is_one_self_contained_file_carrying_the_report() -> None:
     # --html writes a ready-to-open page that needs NOTHING else: no CDN, no fonts, no images. The
-    # Stryker report rides in a non-executable <script type="application/json"> block for tooling.
+    # JSON report rides in a non-executable <script type="application/json"> block for tooling.
     # (The page itself is covered in depth by tests/test_htmlreport.py.)
     report = stryker_report(_run(), "f.gd", _SRC, "gdscript")
     html = html_report(report)
@@ -482,3 +564,399 @@ def test_stryker_report_carries_the_enum_explanation(tmp_path: Path) -> None:
     # Still SURVIVED, still scored: the explanation changed, the accounting did not.
     assert entry["status"] == "Survived"
     assert run.mutation_score == 0.0
+
+
+def test_all_three_survivor_surfaces_render_the_same_posix_path(tmp_path: Path) -> None:
+    """The job summary, the console block and the report keys must agree on a survivor's path.
+
+    `_survivor_markdown`'s own docstring promises the three surfaces "can never drift", but the
+    path was not part of that parity: it printed `mutant.path` raw while the other two had been
+    moved to `.as_posix()`, so a Windows run's job summary disagreed with its own console output
+    about the same survivor. Caught in review, after a fix that closed two of the three.
+
+    The path is built with `Path` rather than a hardcoded separator: `str()` renders a backslash on
+    Windows and a forward slash on POSIX, so a literal would make this unsatisfiable on one of them.
+    """
+    source = "func can_act():\n\treturn alive and not stunned\n"
+    nested = tmp_path / "corpus"
+    nested.mkdir()
+    path = nested / "turn_order.gd"
+    path.write_text(source, encoding="utf-8")
+    mutant = Mutant(str(path), Span(2, 15, 2, 18), "boolean", "and", "or")
+    run = MutationRun((MutantOutcome(mutant, Verdict.SURVIVED),))
+
+    markdown = job_summary_markdown(run)
+    console = "\n".join(render_survivor(mutant, source.splitlines()))
+
+    expected = Path(path).as_posix()
+    assert f"#### `{expected}:2`" in markdown
+    assert expected in console
+    # And no host-separator rendering: on Windows `str(path)` is the backslash form the job summary
+    # used to print, which must now appear in neither surface. On POSIX the two forms are equal, so
+    # the guard is skipped rather than asserting something trivially true.
+    if str(path) != expected:
+        assert str(path) not in markdown
+        assert str(path) not in console
+
+
+def _budget_run(*outcomes: MutantOutcome) -> MutationRun:
+    return MutationRun(outcomes)
+
+
+def _mutant(column: int) -> Mutant:
+    return Mutant("f.gd", Span(2, column, 2, column + 1), "numeric", "1", "0")
+
+
+def test_a_reprieved_mutant_is_named_in_the_summary() -> None:
+    # The run's own honesty check: tracking mutants that were almost mislabeled as hangs. This
+    # mutant ran past its first time budget and then finished under the larger confirmation
+    # budget, so it was never hanging. A tool that took the first budget's word for it would have
+    # recorded a kill here, silently, and the mutation score would have gone up for nothing.
+    run = _budget_run(
+        MutantOutcome(_mutant(9), Verdict.SURVIVED, over_budget=True),
+        MutantOutcome(_mutant(15), Verdict.KILLED),
+    )
+    assert run.reprieved == 1
+    assert "reprieved: 1  (ran past the first budget, then finished: not hangs)" in console_summary(
+        run
+    )
+
+
+def test_a_confirmed_timeout_says_it_was_confirmed() -> None:
+    run = _budget_run(MutantOutcome(_mutant(9), Verdict.TIMEOUT, over_budget=True))
+    assert run.confirmed_timeouts == 1
+    assert "of the timeouts, 1 confirmed by a second, longer run" in console_summary(run)
+
+
+def test_an_unconfirmed_timeout_says_so_rather_than_staying_quiet() -> None:
+    # An explicit --timeout, or a baseline whose report gave no durations, leaves a timeout
+    # unchecked. Saying nothing would read as confirmation, and the tally above would look like it
+    # meant more than it does. So the zero case is stated out loud.
+    run = _budget_run(MutantOutcome(_mutant(9), Verdict.TIMEOUT))
+    assert run.confirmed_timeouts == 0
+    assert "of the timeouts, 0 not confirmed by a second run" in console_summary(run)
+    assert "memory" not in console_summary(run)
+
+
+def test_the_summary_counts_the_mutants_stopped_for_their_memory() -> None:
+    run = _budget_run(
+        MutantOutcome(_mutant(9), Verdict.TIMEOUT, error="Stopped at 3.0 GiB of memory."),
+        MutantOutcome(_mutant(15), Verdict.TIMEOUT),
+        MutantOutcome(_mutant(20), Verdict.ERROR, error="crashed"),
+    )
+    assert "  of the timeouts, 1 stopped for using too much memory" in console_summary(run)
+
+
+def test_a_mutant_stopped_for_its_memory_in_the_second_run_is_not_a_confirmed_hang() -> None:
+    # It ran out of its first time budget, then passed the memory limit in the longer run.
+    stopped = MutantOutcome(
+        _mutant(9), Verdict.TIMEOUT, over_budget=True, error="Stopped at 3.0 GiB of memory."
+    )
+    hung = MutantOutcome(_mutant(15), Verdict.TIMEOUT, over_budget=True)
+    assert _budget_run(stopped).confirmed_timeouts == 0
+    assert _budget_run(stopped, hung).confirmed_timeouts == 1
+
+
+def test_a_run_with_no_timeouts_says_nothing_about_budgets() -> None:
+    # A run where none of this happened stays exactly as quiet as it always was.
+    summary = console_summary(_budget_run(MutantOutcome(_mutant(9), Verdict.SURVIVED)))
+    assert "reprieved" not in summary
+    assert "of the timeouts" not in summary
+
+
+def _invalid(column: int, error: str | None) -> MutantOutcome:
+    span = Span(4, column, 4, column + 7)
+    m = Mutant("sub/f.gd", span, "statement_deletion", "var x = 1", "pass")
+    return MutantOutcome(m, Verdict.INVALID, error=error)
+
+
+def test_an_invalid_mutant_carries_its_error_as_the_status_reason() -> None:
+    run = MutationRun((_invalid(1, "Parse Error: unused"), _invalid(2, None)))
+    report = stryker_report(run, "sub/f.gd", "x", "gdscript")
+    mutants = report["files"]["sub/f.gd"]["mutants"]
+    assert [(m["status"], m.get("statusReason")) for m in mutants] == [
+        ("CompileError", "Parse Error: unused"),
+        ("CompileError", None),
+    ]
+
+
+def test_console_summary_lists_each_invalid_mutant_with_its_error() -> None:
+    run = MutationRun((_invalid(1, "Parse Error: unused"), _invalid(2, None)))
+    out = console_summary(run)
+    assert "Invalid (2): these never ran, so no test judged them." in out
+    assert "  sub/f.gd:4:1  statement_deletion  " in out
+    assert "\n    Parse Error: unused\n" in out
+    assert out.index("Invalid (2)") < out.index("Results")
+    assert "judged them.\n\n  sub/f.gd:4:1" in out
+    assert re.search(r"statement_deletion  [^\n]*\n\n", out.split("Invalid (2)")[1])
+    assert "invalid:  2" in out
+
+
+def test_console_summary_caps_the_invalid_list_and_counts_the_rest() -> None:
+    run = MutationRun(tuple(_invalid(c, "e") for c in range(1, 14)))
+    out = console_summary(run)
+    assert out.count("statement_deletion") == 10
+    assert "  and 3 more invalid mutants (run with --json to list them all)" in out
+    ten = console_summary(MutationRun(tuple(_invalid(c, "e") for c in range(1, 11))))
+    assert "more invalid" not in ten
+    eleven = console_summary(MutationRun(tuple(_invalid(c, "e") for c in range(1, 12))))
+    assert "  and 1 more invalid mutant (run with --json to list them all)" in eleven
+    twelve = console_summary(MutationRun(tuple(_invalid(c, "e") for c in range(1, 13))))
+    assert "  and 2 more invalid mutants (run with --json to list them all)" in twelve
+
+
+def test_console_summary_has_no_invalid_section_without_invalid_mutants() -> None:
+    assert "Invalid (" not in console_summary(MutationRun((_survivor("f.gd", 1),)))
+
+
+def _invalid_run(count: int, error: str | None = "e") -> MutationRun:
+    return MutationRun(tuple(_invalid(c, error) for c in range(1, count + 1)))
+
+
+def _errored_run(count: int, error: str | None = "why\nlog") -> MutationRun:
+    outcomes = _invalid_run(count, error).outcomes
+    return MutationRun(tuple(replace(o, verdict=Verdict.ERROR) for o in outcomes))
+
+
+def test_the_summary_lists_each_errored_mutant_with_the_first_line_of_its_reason() -> None:
+    assert console_summary(_errored_run(1)).startswith(
+        "Errors (1): no test judged these, and they are not in the score.\n\n"
+        "  sub/f.gd:4:1  statement_deletion  var x = 1 -> pass\n    why\n\nResults\n"
+    )
+    md = job_summary_markdown(_errored_run(1))
+    assert md.endswith(
+        "\n\n### Errors (1)\n\nNo test judged these, and they are not in the score.\n\n"
+        "- `sub/f.gd:4:1` · statement_deletion · `var x = 1 -> pass`\n  `why`\n\n"
+        "No surviving mutants, but some ended as errors, so no test judged those.\n"
+    )
+
+
+@pytest.mark.parametrize("error", [None, "", " \n"])
+def test_an_errored_mutant_without_a_reason_gets_no_empty_line_for_it(error: str | None) -> None:
+    run = _errored_run(1, error)
+    assert "var x = 1 -> pass\n\nResults" in console_summary(run)
+    assert "var x = 1 -> pass`\n\nNo surviving" in job_summary_markdown(run)
+
+
+@pytest.mark.parametrize(
+    ("count", "more"),
+    [
+        (10, None),
+        (11, "and 1 more errored mutant (run with --json to list them all)"),
+        (12, "and 2 more errored mutants (run with --json to list them all)"),
+    ],
+)
+def test_the_summaries_list_ten_errored_mutants_and_count_the_rest(
+    count: int, more: str | None
+) -> None:
+    text, md = (render(_errored_run(count)) for render in (console_summary, job_summary_markdown))
+    assert text.count("    why\n") == md.count("  `why`\n") == 10
+    if more is None:
+        assert "more errored" not in text + md
+    else:
+        assert f"    why\n  {more}\n\nResults" in text
+        assert f"  `why`\n\n{more}\n\nNo surviving" in md
+
+
+def test_a_run_without_errors_has_no_error_section() -> None:
+    run = MutationRun((_survivor("f.gd", 1),))
+    assert "Errors (" not in console_summary(run) + job_summary_markdown(run)
+
+
+def test_job_summary_has_no_invalid_section_without_invalid_mutants() -> None:
+    assert "Invalid (" not in job_summary_markdown(MutationRun((_survivor("f.gd", 1),)))
+
+
+def test_job_summary_lists_an_invalid_mutant_with_its_reason_above_the_closing_line() -> None:
+    md = job_summary_markdown(MutationRun((_invalid(1, "Parse Error: unused"),)))
+    assert "### Invalid (1)\n\nThese never ran, so no test judged them:\n\n" in md
+    assert "- `sub/f.gd:4:1` · statement_deletion · `var x = 1 -> pass`\n" in md
+    assert "\n  `Parse Error: unused`\n" in md
+    assert "1 invalid" in md
+    closing = "\n\nNo test judged any mutant, so this run says nothing about your tests.\n"
+    assert md.index("### Invalid (1)") < md.index(closing)
+    assert md.endswith(closing)
+
+
+@pytest.mark.parametrize("verdict", [Verdict.INVALID, Verdict.IGNORED])
+def test_job_summary_claims_nothing_was_caught_when_no_test_judged_a_mutant(
+    verdict: Verdict,
+) -> None:
+    unjudged = replace(_invalid(1, None), verdict=verdict)
+    md = job_summary_markdown(MutationRun((unjudged,)))
+    assert "No test judged any mutant" in md and "they caught" not in md
+
+
+def test_job_summary_says_no_test_reaches_the_code_when_that_is_why_none_was_caught() -> None:
+    invalid = _invalid(1, None)
+    unreached = replace(invalid, verdict=Verdict.NO_COVERAGE)
+    md = job_summary_markdown(MutationRun((invalid, unreached)))
+    closing = "\n\nYour tests caught no mutant: no test reaches the lines listed above.\n"
+    assert md.endswith(closing)
+    assert md.index("### No coverage (1)") < md.index(closing)
+
+
+@pytest.mark.parametrize("verdict", [Verdict.KILLED, Verdict.TIMEOUT])
+def test_job_summary_says_all_caught_once_a_test_judged_one(verdict: Verdict) -> None:
+    unjudged = _invalid(1, None)
+    md = job_summary_markdown(MutationRun((unjudged, replace(unjudged, verdict=verdict))))
+    assert md.endswith("Every mutant your tests could catch, they caught.\n")
+
+
+def test_job_summary_lists_invalid_mutants_above_the_survivors() -> None:
+    run = MutationRun((_survivor("f.gd", 1), _invalid(1, "Parse Error: unused")))
+    md = job_summary_markdown(run)
+    assert md.index("### Invalid (1)") < md.index("### Surviving mutants (1)")
+
+
+def test_job_summary_lists_an_invalid_mutant_that_has_no_reason_without_an_empty_line() -> None:
+    md = job_summary_markdown(_invalid_run(1, None))
+    assert "- `sub/f.gd:4:1` · statement_deletion · `var x = 1 -> pass`\n\n" in md
+    assert "  ``" not in md
+
+
+def test_job_summary_shows_ten_invalid_mutants_and_no_more_line() -> None:
+    md = job_summary_markdown(_invalid_run(10))
+    assert md.count("statement_deletion") == 10
+    assert "more invalid" not in md
+
+
+def test_job_summary_says_one_more_invalid_mutant_in_the_singular() -> None:
+    md = job_summary_markdown(_invalid_run(11))
+    assert md.count("statement_deletion") == 10
+    assert "\nand 1 more invalid mutant (run with --json to list them all)\n" in md
+
+
+def test_job_summary_says_more_invalid_mutants_in_the_plural() -> None:
+    md = job_summary_markdown(_invalid_run(12))
+    assert "\nand 2 more invalid mutants (run with --json to list them all)\n" in md
+
+
+def _lines_around_more_invalid(md: str) -> tuple[list[str], int]:
+    lines = md.split("\n")
+    at = next(
+        i for i, line in enumerate(lines) if line.startswith("and ") and "more invalid" in line
+    )
+    return lines, at
+
+
+@pytest.mark.parametrize("error", ["e", None])
+@pytest.mark.parametrize("survivors", [False, True])
+def test_job_summary_sets_the_more_invalid_line_off_the_list_with_blank_lines(
+    error: str | None, survivors: bool
+) -> None:
+    mutants = tuple(_invalid(c, error) for c in range(1, 12))
+    run = MutationRun((*mutants, _survivor("f.gd", 1)) if survivors else mutants)
+    lines, at = _lines_around_more_invalid(job_summary_markdown(run))
+    # A non-blank line right after a list item is read as part of that item (lazy continuation),
+    # so the line sits alone: blank above it and blank below it.
+    assert lines[at - 1] == ""
+    assert lines[at - 2].startswith(("- ", "  "))
+    assert lines[at + 1] == ""
+    assert lines[at + 2] == (
+        "### Surviving mutants (1)"
+        if survivors
+        else "No test judged any mutant, so this run says nothing about your tests."
+    )
+
+
+def test_job_summary_keeps_a_change_holding_a_backtick_in_one_code_span() -> None:
+    m = Mutant("a.gd", Span(1, 1, 1, 12), "string_literal", 'print("`")', "pass")
+    md = job_summary_markdown(
+        MutationRun((MutantOutcome(m, Verdict.INVALID, error="Parse Error: e"),))
+    )
+    assert '- `a.gd:1:1` · string_literal · ``print("`") -> pass``\n  `Parse Error: e`\n' in md
+
+
+def test_job_summary_keeps_a_reason_with_markup_inert() -> None:
+    reason = "Parse Error: a <b>|</b> `tick` ``two``"
+    md = job_summary_markdown(MutationRun((_invalid(1, reason),)))
+    assert "\n  ``` " + reason + " ```\n" in md
+
+
+def test_job_summary_puts_a_multiline_reason_on_one_line() -> None:
+    md = job_summary_markdown(MutationRun((_invalid(1, "one\n  two"),)))
+    assert "\n  `one two`\n" in md
+
+
+def test_job_summary_of_a_shard_keeps_its_note_and_its_invalid_list() -> None:
+    md = job_summary_markdown(_invalid_run(1), note="Shard 1 of 2")
+    assert md.index("Shard 1 of 2") < md.index("### Invalid (1)")
+
+
+def test_job_summary_pads_a_reason_that_starts_with_a_backtick() -> None:
+    md = job_summary_markdown(MutationRun((_invalid(1, "`x` is bad"),)))
+    assert "\n  `` `x` is bad ``\n" in md
+
+
+@pytest.mark.parametrize("original", ['var s := "a  b"', "var x    = 1", 'var s := "a\tb"'])
+def test_a_change_with_runs_of_blanks_reads_the_same_in_the_console_and_the_job_summary(
+    original: str,
+) -> None:
+    m = Mutant("a.gd", Span(1, 1, 1, 12), "statement_deletion", original, "pass")
+    run = MutationRun((MutantOutcome(m, Verdict.INVALID, error="Parse Error: e"),))
+    assert f"{original} -> pass" in console_summary(run)
+    assert f"`{original} -> pass`" in job_summary_markdown(run)
+
+
+def test_job_summary_keeps_double_spaces_and_tabs_inside_a_reason() -> None:
+    md = job_summary_markdown(MutationRun((_invalid(1, "Parse Error: a  b\tc"),)))
+    assert "\n  `Parse Error: a  b\tc`\n" in md
+
+
+def test_job_summary_keeps_a_location_holding_a_backtick_in_one_code_span() -> None:
+    m = Mutant("sub/a`b.gd", Span(1, 1, 1, 5), "statement_deletion", "var x = 1", "pass")
+    md = job_summary_markdown(MutationRun((MutantOutcome(m, Verdict.INVALID, error="e"),)))
+    assert "- ``sub/a`b.gd:1:1`` · statement_deletion · `var x = 1 -> pass`\n" in md
+
+
+# `_code_span` turns each run of whitespace that holds a line break into one space. The expected
+# values below were taken from the version that used `re.sub(r"\s*[\r\n]\s*", " ", text)`.
+@pytest.mark.parametrize(
+    ("text", "span"),
+    [
+        ("a\nb", "`a b`"),
+        ("a \r\n  b", "`a b`"),
+        ("a\tb", "`a\tb`"),
+        ("a   b", "`a   b`"),
+        ("  a  ", "`  a  `"),
+        ("\nx\n", "` x `"),
+        ("a \t \n \t b", "`a b`"),
+        ("a\x0bb", "`a\x0bb`"),
+        ("a\u2028b", "`a\u2028b`"),
+        ("a\x85b", "`a\x85b`"),
+        ("x\r\ry", "`x y`"),
+        ("a\xa0\nb", "`a b`"),
+        ("`\n`", "`` ` ` ``"),
+        ("a  b\n\n  c   d", "`a  b c   d`"),
+        ("", "``"),
+    ],
+)
+def test_code_span_turns_whitespace_around_a_line_break_into_one_space(
+    text: str, span: str
+) -> None:
+    assert _code_span(text) == span
+
+
+def test_code_span_matches_the_old_rule_on_varied_input() -> None:
+    import random
+
+    rng = random.Random(142)
+    alphabet = ["a", "`", " ", " ", "\t", "\n", "\r", "\x0b", "\xa0", "\u2028", "\x85"]
+    for _ in range(3000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 14)))
+        old = re.sub(r"\s*[\r\n]\s*", " ", text)
+        fence = "`" * (max((len(run) for run in re.findall("`+", old)), default=0) + 1)
+        pad = " " if old.startswith("`") or old.endswith("`") else ""
+        assert _code_span(text) == f"{fence}{pad}{old}{pad}{fence}", repr(text)
+
+
+def test_code_span_takes_linear_time_on_a_long_run_of_spaces() -> None:
+    # The old rule took about 35 s on this line; the fix takes a few milliseconds. The 5 s limit
+    # leaves a wide margin for a slow machine.
+    import time
+
+    text = "a" + " " * 100_000 + "b"
+    start = time.perf_counter()
+    assert _code_span(text) == f"`{text}`"
+    assert time.perf_counter() - start < 5

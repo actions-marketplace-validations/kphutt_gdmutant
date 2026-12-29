@@ -1,24 +1,34 @@
 """Tests for the CLI (`gdmutant run`), driven without Godot via an injected fake runner."""
 
+import argparse
+import io
 import json
 import os
 import subprocess
-import tempfile
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
-from conftest import MarkerRunner
+from conftest import MarkerRunner, copy_of_template, cwd_scratch_dir
+from test_subprocess_decoding import UNDECODABLE
 
 import gdmutant.cli as cli
 from gdmutant.adapters.gdscript.runner import GutRunner
 from gdmutant.cli import (
+    _CONFIG_FILENAME,
+    _CONFIG_KEY_TO_DEST,
     _DEFAULT_REPORT,
     _EXAMPLE_NAME,
+    _GDUNIT_ADDON_REL,
+    _GUT_ADDON_REL,
     _cpu_worker_ceiling,
     _default_report_stem,
+    _detect_runner,
     _git_backup,
     _load_config,
     _report_path_problem,
@@ -26,18 +36,34 @@ from gdmutant.cli import (
     _resolve_jobs,
     _resolve_progress_style,
     _write_example,
+    _write_init_config,
     build_parser,
     list_mutants,
     main,
     run_mutation,
 )
-from gdmutant.engine.loop import ProgressStyle
+from gdmutant.engine.coverage import SELF_CHECK_SAMPLE, CoverageAnalysis
+from gdmutant.engine.journal import JournalRefused
+from gdmutant.engine.loop import (
+    BaselineFailed,
+    ProgressStyle,
+    SourceOutsideProject,
+    SourceWriteFailed,
+)
 from gdmutant.engine.runner import CommandRunner, SuiteResult
+from gdmutant.engine.saved_baseline import SavedBaselineRefused
 
 # git exports these to point subprocesses at the *invoking* repo. When pytest runs inside a git
 # hook (e.g. pre-push), inheriting them makes `_git` operate on the hook's repo instead of the
 # intended tmp dir — corrupting every fixture that builds a throwaway repo.
 _GIT_ENV_LEAKS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+
+_GIT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -47,7 +73,20 @@ def _git(repo: Path, *args: str) -> None:
     regardless of any hook environment that spawned pytest.
     """
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_LEAKS}
-    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env)
+    # A commit identity, given here rather than by two `git config` calls per fixture repo: every
+    # extra git launch costs tens of milliseconds on Windows, the suite builds a few hundred of
+    # these repos, and a mutation sweep runs the whole suite once per surviving mutant. It also
+    # means a machine with no global git identity can still build the fixtures.
+    env.update(_GIT_IDENTITY)
+    subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
 
 
 def _leak_decoy_env(decoy_repo: Path) -> dict[str, str]:
@@ -66,27 +105,40 @@ def _init_decoy_repo(decoy_repo: Path) -> None:
     'hook's own repo' a leaked GIT_DIR/etc. would incorrectly redirect git calls to."""
     decoy_repo.mkdir()
     _git(decoy_repo, "init")
-    _git(decoy_repo, "config", "user.email", "hook@example.com")
-    _git(decoy_repo, "config", "user.name", "Hook")
     (decoy_repo / "unrelated.txt").write_text("x", encoding="utf-8")
     _git(decoy_repo, "add", "unrelated.txt")
     _git(decoy_repo, "commit", "-m", "decoy init")
 
 
+def _copy_of_committed_repo(dest: Path, name: str, text: str) -> Path:
+    """`dest` turned into a git repo with `name` holding `text` committed and clean.
+
+    Built once per test run and copied per test (`copy_of_template` in conftest.py): building one
+    costs three git launches, about 70ms on Windows, copying about 16ms, and this file needs 40-odd
+    of them. git reads the copy as a clean, committed tree."""
+
+    def build(template: Path) -> None:
+        _git(template, "init")
+        (template / name).write_text(text, encoding="utf-8")
+        _git(template, "add", name)
+        _git(template, "commit", "-m", f"add {name}")
+
+    copy_of_template(dest, f"test_cli committed repo {name!r} {text!r}", build)
+    return dest / name
+
+
+_GD_SRC = "func f(a, b) -> bool:\n\treturn a > b and a < b\n"
+
+
 def _committed_repo(tmp_path: Path) -> Path:
     """A git repo containing a committed, clean f.gd — the base for the dirty-tree tests."""
-    _git(tmp_path, "init")
-    _git(tmp_path, "config", "user.email", "t@example.com")
-    _git(tmp_path, "config", "user.name", "Test")
-    _gd(tmp_path)  # writes f.gd
-    _git(tmp_path, "add", "f.gd")
-    _git(tmp_path, "commit", "-m", "add f.gd")
+    _copy_of_committed_repo(tmp_path, "f.gd", _GD_SRC)
     return tmp_path
 
 
 def _gd(tmp_path: Path) -> Path:
     path = tmp_path / "f.gd"
-    path.write_text("func f(a, b) -> bool:\n\treturn a > b and a < b\n", encoding="utf-8")
+    path.write_text(_GD_SRC, encoding="utf-8")
     return path
 
 
@@ -99,7 +151,9 @@ def test_run_mutation_prints_summary_and_returns_zero_with_survivors(
     out = capsys.readouterr().out
     assert "Mutation score:" in out
     assert "Survivors" in out
-    assert str(path) in out  # each survivor line names the real source path
+    # Each survivor line names the real source path, POSIX-rendered on every OS (never `str(path)`,
+    # which is a backslash form on Windows that the report deliberately no longer prints).
+    assert Path(path).as_posix() in out
 
 
 def test_all_survived_warning_reaches_stderr_when_no_mutant_is_killed(
@@ -112,7 +166,7 @@ def test_all_survived_warning_reaches_stderr_when_no_mutant_is_killed(
     assert rc == 0  # a warning, not an error
     captured = capsys.readouterr()
     assert "evaluated mutants survived" in captured.err  # warning is on stderr
-    assert str(path) in captured.err  # names the mutated file
+    assert Path(path).as_posix() in captured.err  # names the mutated file, as the survivors do
     assert "Mutation score:" in captured.out  # score still printed (unchanged)
 
 
@@ -168,6 +222,198 @@ def test_emit_runner_warning_silent_for_a_runner_without_the_contract(
     assert capsys.readouterr() == ("", "")
 
 
+_CANARY_TEXT = "warning: stub canary"
+
+
+class _CanaryThenBaselineFailure:
+    """A runner whose canary has fired and whose baseline run then raises `BaselineFailed`."""
+
+    def run(self, project_dir: str, timeout: float | None = None) -> SuiteResult:
+        raise BaselineFailed("stub baseline failure")
+
+    def run_warning(self) -> str | None:
+        return _CANARY_TEXT
+
+
+@pytest.mark.parametrize(
+    ("path_count", "save", "entry"),
+    [
+        (1, False, "run_mutation"),
+        (2, False, "run_mutation_paths"),
+        (1, True, "save_baseline"),
+    ],
+    ids=["single-file", "several-files", "save-baseline"],
+)
+def test_a_run_that_ends_on_a_baseline_error_still_prints_the_runner_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    path_count: int,
+    save: bool,
+    entry: str,
+) -> None:
+    # Single file, several files, and --save-baseline each end in `except BaselineFailed`; the
+    # runner's warning goes to stderr there too, the exit code stays 1, and stdout has none of it.
+    files = [_gd(tmp_path)]
+    if path_count == 2:
+        other = tmp_path / "g.gd"
+        other.write_text(_GD_SRC, encoding="utf-8")
+        files.append(other)
+    monkeypatch.setattr(cli, "GutRunner", lambda **kwargs: _CanaryThenBaselineFailure())
+    # --save-baseline asks Godot its version; a stand-in keeps this test from starting a process.
+    monkeypatch.setattr(cli, "_godot_version", lambda godot, project: "4.7")
+    # Wrap each entry point so the test can say which of the three paths the run really took.
+    taken: list[str] = []
+
+    def spy(name: str) -> Callable[..., int]:
+        real = getattr(cli, name)
+
+        def wrapped(*args: Any, **kwargs: Any) -> int:
+            taken.append(name)
+            return int(real(*args, **kwargs))
+
+        return wrapped
+
+    for name in ("run_mutation", "run_mutation_paths", "save_baseline"):
+        monkeypatch.setattr(cli, name, spy(name))
+    argv = ["run", *map(str, files), "--project", str(tmp_path), "--runner", "gut"]
+    if save:
+        argv += ["--save-baseline", str(tmp_path / "saved.json")]
+    assert main(argv) == 1
+    assert taken == [entry]
+    captured = capsys.readouterr()
+    assert captured.err.count(_CANARY_TEXT) == 1
+    assert "stub baseline failure" in captured.err
+    assert _CANARY_TEXT not in captured.out
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["written", "write-fails"])
+def test_save_baseline_prints_the_runner_warning_on_its_success_and_write_failure_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    write_fails: bool,
+) -> None:
+    # Once the baseline is measured, the runner may have set its warning (a GUT marker run that
+    # collected more tests than the baseline). The stub returns it whatever the run did. It must
+    # reach stderr once on the exit that writes the file (0) and the one that cannot (2).
+    path = _gd(tmp_path)
+    monkeypatch.setattr(cli, "GutRunner", lambda **kwargs: _RunWarningRunner(_CANARY_TEXT))
+    monkeypatch.setattr(cli, "_godot_version", lambda godot, project: "4.7")
+    monkeypatch.setattr(
+        cli, "measure", lambda *args, **kwargs: SimpleNamespace(tests=3, coverage=None)
+    )
+
+    def write(*args: Any, **kwargs: Any) -> None:
+        if write_fails:
+            raise OSError("stub disk full")
+
+    monkeypatch.setattr(cli, "write_saved_baseline", write)
+    argv = ["run", str(path), "--project", str(tmp_path), "--runner", "gut"]
+    argv += ["--save-baseline", str(tmp_path / "saved.json")]
+    assert main(argv) == (2 if write_fails else 0)
+    captured = capsys.readouterr()
+    assert captured.err.count(_CANARY_TEXT) == 1
+    assert _CANARY_TEXT not in captured.out
+    assert ("stub disk full" in captured.err) == write_fails
+    assert ("Saved the baseline" in captured.out) != write_fails
+
+
+class _CanaryRunner:
+    """A runner whose canary has fired. It is never run: the engine call under test is replaced."""
+
+    def run(self, project_dir: str, timeout: float | None = None) -> SuiteResult:
+        raise NotImplementedError
+
+    def run_warning(self) -> str | None:
+        return _CANARY_TEXT
+
+
+@pytest.mark.parametrize("several", [False, True], ids=["single-file", "several-files"])
+@pytest.mark.parametrize(
+    "refusal",
+    [SourceOutsideProject, SourceWriteFailed, JournalRefused, SavedBaselineRefused],
+)
+def test_a_run_that_ends_on_a_setup_error_still_prints_the_runner_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    refusal: type[Exception],
+    several: bool,
+) -> None:
+    # The second `except` of both run paths (a source that cannot be written mid-run, a journal or
+    # saved baseline that is refused, a source outside the project) also ends the run, after
+    # mutants may have run and set the runner's warning. It prints once, on stderr, exit code 2.
+    files = [_gd(tmp_path)]
+    if several:
+        other = tmp_path / "g.gd"
+        other.write_text(_GD_SRC, encoding="utf-8")
+        files.append(other)
+
+    def stop(*args: Any, **kwargs: Any) -> Any:
+        raise refusal("stub refusal mid-run")
+
+    monkeypatch.setattr(cli, "GutRunner", lambda **kwargs: _CanaryRunner())
+    monkeypatch.setattr(cli, "run_paths" if several else "run", stop)
+    argv = ["run", *map(str, files), "--project", str(tmp_path), "--runner", "gut"]
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert "error: stub refusal mid-run" in captured.err
+    assert captured.err.count(_CANARY_TEXT) == 1
+    assert _CANARY_TEXT not in captured.out
+
+
+class _CanaryOnAPassingSuite(_CanaryRunner):
+    """`_CanaryRunner` with a suite that always passes, so a run finishes: baseline green, every
+    mutant survives, and the report prints."""
+
+    def run(self, project_dir: str, timeout: float | None = None) -> SuiteResult:
+        return SuiteResult(tests=3, failures=0, errors=0)
+
+
+class _Tape(io.StringIO):
+    """A text stream that also appends each write, tagged with its name, to a list shared by the
+    two streams, so a test can see the order in which stdout and stderr were written."""
+
+    def __init__(self, name: str, log: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self._name = name
+        self._log = log
+
+    def write(self, text: str, /) -> int:
+        self._log.append((self._name, text))
+        return super().write(text)
+
+
+@pytest.mark.parametrize("several", [False, True], ids=["single-file", "several-files"])
+def test_a_finished_run_prints_the_runner_warning_on_stderr_after_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, several: bool
+) -> None:
+    # The two success exits (single file, several files) print the runner's warning once, on stderr,
+    # after the score summary. `main` runs for real against a stub runner that starts no process.
+    files = [_gd(tmp_path)]
+    if several:
+        other = tmp_path / "g.gd"
+        other.write_text(_GD_SRC, encoding="utf-8")
+        files.append(other)
+    monkeypatch.setattr(cli, "GutRunner", lambda **kwargs: _CanaryOnAPassingSuite())
+    log: list[tuple[str, str]] = []
+    monkeypatch.setattr(sys, "stdout", _Tape("out", log))
+    monkeypatch.setattr(sys, "stderr", _Tape("err", log))
+    argv = ["run", *map(str, files), "--project", str(tmp_path), "--runner", "gut"]
+    assert main(argv) == 0
+    err_writes = [i for i, (name, text) in enumerate(log) if name == "err" and _CANARY_TEXT in text]
+    out_text = "".join(text for name, text in log if name == "out")
+    err_text = "".join(text for name, text in log if name == "err")
+    assert err_text.count(_CANARY_TEXT) == 1
+    assert len(err_writes) == 1  # printed in one write, so its position in the log is its start
+    assert _CANARY_TEXT not in out_text
+    assert ("2 files:" in out_text) == several  # the run took the path this case names
+    summary = next(i for i, (name, text) in enumerate(log) if "Mutation score:" in text)
+    assert log[summary][0] == "out"
+    assert summary < err_writes[0]
+
+
 def test_run_mutation_writes_valid_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = _gd(tmp_path)
     report_file = tmp_path / "report.json"
@@ -180,10 +426,14 @@ def test_run_mutation_writes_valid_json(tmp_path: Path, capsys: pytest.CaptureFi
     assert '\n  "schemaVersion"' in text
     data = json.loads(text)
     assert data["schemaVersion"] == "2"
-    assert str(path) in data["files"]
-    assert data["files"][str(path)]["mutants"]
-    assert data["files"][str(path)]["language"] == "gdscript"  # CLI passes the language through
-    assert data["files"][str(path)]["source"] == path.read_text(encoding="utf-8")  # real source
+    # Report `files` keys are POSIX-normalized regardless of host OS, so compare against
+    # `.as_posix()`, never a raw `str(Path(...))` (which renders backslashes on Windows — see
+    # AGENTS.md's platform-path-rendering warning).
+    key = path.as_posix()
+    assert key in data["files"]
+    assert data["files"][key]["mutants"]
+    assert data["files"][key]["language"] == "gdscript"  # CLI passes the language through
+    assert data["files"][key]["source"] == path.read_text(encoding="utf-8")  # real source
     assert "Wrote report to" in capsys.readouterr().out  # the confirmation line is printed
 
 
@@ -201,6 +451,52 @@ def test_run_mutation_writes_html_report(
     assert "<html" in html and "mutation score" in html
     assert 'src="http' not in html
     assert "Wrote HTML report to" in capsys.readouterr().out
+
+
+def test_write_reports_confirmations_print_the_resolved_absolute_path(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The confirmation lines must name where the report actually landed, not echo back
+    # whatever (possibly relative) string the caller passed in — the process's working directory is
+    # not necessarily the project dir or the mutated file's own dir (the three commonly differ in a
+    # real run), so a bare filename alone doesn't locate the file. Built from relpath rather than
+    # os.chdir(): a global cwd change breaks mutmut's mutated-module resolution (see
+    # tests/test_mutation_baseline_inputs.py), so this stays chdir-free like every other test here.
+    #
+    # `tmp_path` is deliberately not used: `os.path.relpath` defaults its `start` to the cwd and
+    # raises `ValueError` when that cwd is on a different drive than the target, which is exactly
+    # how a hosted Windows runner's checkout (`D:`) and `tmp_path` (`%TEMP%`, `C:`) commonly land —
+    # see `test_an_ordinary_file_is_named_once_and_only_once` for the same trap. `cwd_scratch_dir`
+    # makes its folder under the working directory, same drive as the cwd by construction.
+    with cwd_scratch_dir() as scratch:
+        json_rel = os.path.relpath(str(scratch / "r.json"))
+        html_rel = os.path.relpath(str(scratch / "r.html"))
+        rc = cli._write_reports(
+            {"schemaVersion": "2", "files": {}}, json_rel, html_rel, str(scratch)
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert os.path.abspath(json_rel) in out
+        assert os.path.abspath(html_rel) in out
+        # The relative strings themselves are gone, not just overshadowed by the absolute ones.
+        assert json_rel not in out.replace(os.path.abspath(json_rel), "")
+        assert html_rel not in out.replace(os.path.abspath(html_rel), "")
+
+
+def test_write_reports_write_errors_still_echo_the_literal_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A write failure must keep quoting the path exactly as the caller typed it, so a mistyped path
+    # is visible as a typo rather than resolved into something that looks like a real location.
+    bad_json = str(tmp_path / "missing-dir" / "r.json")
+    rc = cli._write_reports({"schemaVersion": "2", "files": {}}, bad_json, None, str(tmp_path))
+    assert rc == 2
+    assert bad_json in capsys.readouterr().err
+
+    bad_html = str(tmp_path / "missing-dir" / "r.html")
+    rc = cli._write_reports({"schemaVersion": "2", "files": {}}, None, bad_html, str(tmp_path))
+    assert rc == 2
+    assert bad_html in capsys.readouterr().err
 
 
 def test_run_mutation_shows_paths_relative_to_the_project_in_the_html_report(
@@ -227,8 +523,8 @@ def test_run_mutation_shows_paths_relative_to_the_project_in_the_html_report(
     # Nothing a reader sees carries the absolute path.
     visible = page.split('<script type="application/json"', 1)[0]
     assert str(tmp_path).replace("\\", "/") not in visible
-    # The JSON report is deliberately unchanged: its keys are identifiers other tooling resolves.
-    assert str(source) in json.loads(json_file.read_text(encoding="utf-8"))["files"]
+    # The JSON report's keys are POSIX-normalized, regardless of host OS.
+    assert source.as_posix() in json.loads(json_file.read_text(encoding="utf-8"))["files"]
 
 
 def test_run_mutation_emits_progress_to_stderr(
@@ -266,7 +562,7 @@ def test_run_mutation_json_dash_writes_pure_json_to_stdout(
     captured = capsys.readouterr()
     data = json.loads(captured.out)  # stdout is valid JSON, nothing else mixed in
     assert data["schemaVersion"] == "2"
-    assert data["files"][str(path)]["language"] == "gdscript"
+    assert data["files"][path.as_posix()]["language"] == "gdscript"  # POSIX-keyed regardless of OS
     assert "Mutation score:" in captured.err  # the human summary went to stderr
     assert "Mutation score:" not in captured.out
 
@@ -520,6 +816,26 @@ def test_run_mutation_missing_godot_shows_exact_macos_hint_on_darwin(
     rc = run_mutation(str(path), str(tmp_path), MissingGodotRunner())
     assert rc == 2
     assert capsys.readouterr().err.endswith(_MACOS_GODOT_MISSING)
+
+
+def test_run_mutation_missing_godot_shows_exact_windows_hint_on_win32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The Windows download is a zip holding a versioned .exe, so a plain `godot` finds nothing
+    # until it's renamed. The name is matched in any case, and another missing program gets no
+    # Godot advice.
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    path = _gd(tmp_path)
+    assert run_mutation(str(path), str(tmp_path), MissingGodotRunner(filename="Godot")) == 2
+    assert capsys.readouterr().err.endswith(
+        _GENERIC_GODOT_MISSING.replace("'godot'", "'Godot'")
+        + "  On Windows, the Godot .exe is named after its version, "
+        + "so `godot` doesn't find it.\n"
+        + "  Unzip the download and pass the .exe directly, with forward slashes, for example:\n"
+        + "    --godot C:/Godot/Godot_v4.7.2-stable_win64.exe\n"
+    )
+    assert run_mutation(str(path), str(tmp_path), MissingGodotRunner(filename="some-runner")) == 2
+    assert "On Windows" not in capsys.readouterr().err
 
 
 def test_run_mutation_missing_non_godot_binary_omits_godot_specific_hint(
@@ -869,14 +1185,11 @@ def test_run_mutation_unparseable_gdscript_returns_two(
 def test_run_mutation_unwritable_json_path_returns_two(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The mutation run succeeds, but the --json target can't be written (its parent is a file, not a
-    # dir): exit 2 with a message instead of an uncaught OSError. This is the late-write backstop —
-    # the parent *exists and is writable as a file*, so the preflight (which checks existence +
-    # writability of the parent) lets it through, and the write itself fails.
+    # The mutation run succeeds, but the --json target can't be written (no filesystem takes a name
+    # that long): exit 2 with a message instead of an uncaught OSError. This is the late-write
+    # backstop: the preflight looks at the folder, which is fine, and the write itself fails.
     path = _gd(tmp_path)
-    not_a_dir = tmp_path / "afile"
-    not_a_dir.write_text("x", encoding="utf-8")
-    bad_json = not_a_dir / "report.json"  # parent is a regular file -> write fails
+    bad_json = tmp_path / f"{'r' * 300}.json"
     rc = run_mutation(
         str(path), str(tmp_path), MarkerRunner(str(path), ">="), json_path=str(bad_json)
     )
@@ -887,12 +1200,10 @@ def test_run_mutation_unwritable_json_path_returns_two(
 def test_run_mutation_unwritable_html_path_returns_two(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Same late-write backstop for --html: parent is a regular file (passes the preflight), so the
+    # Same late-write backstop for --html: the name is too long (passes the preflight), so the
     # write itself fails -> exit 2 with a clear message, not an uncaught OSError.
     path = _gd(tmp_path)
-    not_a_dir = tmp_path / "afile"
-    not_a_dir.write_text("x", encoding="utf-8")
-    bad_html = not_a_dir / "report.html"  # parent is a regular file -> write fails
+    bad_html = tmp_path / f"{'r' * 300}.html"
     rc = run_mutation(
         str(path), str(tmp_path), MarkerRunner(str(path), ">="), html_path=str(bad_html)
     )
@@ -918,6 +1229,51 @@ def test_report_path_problem_flags_a_missing_directory_naming_the_flag(tmp_path:
         str(tmp_path / "nope" / "report.html"), "--html", stdout_ok=False
     )
     assert problem is not None and "does not exist" in problem and "--html" in problem  # right flag
+
+
+@pytest.mark.parametrize("name", ["report.gd", "REPORT.GD"])
+def test_report_path_problem_refuses_a_script(tmp_path: Path, name: str) -> None:
+    target = tmp_path / name
+    assert _report_path_problem(str(target), "--html", stdout_ok=False) == (
+        f"--html would write over the script {target}. "
+        "The name right after --html is the file it writes"
+    )
+
+
+def test_report_path_problem_refuses_a_folder(tmp_path: Path) -> None:
+    assert _report_path_problem(str(tmp_path), "--json", stdout_ok=True) == (
+        f"--json needs a file name, and this is a folder: {tmp_path}"
+    )
+
+
+def test_report_path_problem_refuses_an_empty_name() -> None:
+    # `--json "$OUT"` with OUT unset. `Path("")` is the current folder, so nothing else refuses it.
+    assert _report_path_problem("", "--json", stdout_ok=True) == (
+        "--json needs a file name, and this one is empty"
+    )
+
+
+def test_report_path_problem_refuses_a_file_as_the_folder(tmp_path: Path) -> None:
+    file = tmp_path / "afile"
+    file.write_text("x", encoding="utf-8")
+    assert _report_path_problem(str(file / "report.json"), "--json", stdout_ok=True) == (
+        f"--json needs a folder to write in, and this is a file: {file}"
+    )
+
+
+@pytest.mark.parametrize("flag", ["--json", "--html"])
+def test_a_report_flag_before_the_scripts_leaves_the_first_script_alone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    # argparse takes the first script as the report's name here, and used to write over it.
+    first, second = tmp_path / "a.gd", tmp_path / "b.gd"
+    for script in (first, second):
+        script.write_text("func f():\n\treturn 1\n", encoding="utf-8")
+    before = first.read_bytes()
+    argv = ["run", flag, str(first), str(second), "--project", str(tmp_path)]
+    assert main([*argv, "--runner", "command", "--command", "not-started"]) == 2
+    assert f"{flag} would write over the script {first}" in capsys.readouterr().err
+    assert first.read_bytes() == before
 
 
 def test_report_path_problem_flags_an_unwritable_directory(
@@ -980,6 +1336,48 @@ def test_run_mutation_missing_addon_returns_two_with_actionable_hint(
     assert "GdUnit4 addon was not found" in err and "--runner command" in err
 
 
+@pytest.mark.parametrize("runner_name", ["gdunit4", "gut"])
+@pytest.mark.parametrize("folders", ["scripts", "src/units"])
+def test_a_run_from_a_folder_inside_the_project_says_to_pass_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], runner_name: str, folders: str
+) -> None:
+    # `gdmutant run scripts/player.gd` with no --project starts Godot in `scripts`. The addon is
+    # installed where it belongs, so "install the addon" would send the user the wrong way.
+    (tmp_path / "project.godot").write_text("", encoding="utf-8")
+    inside = tmp_path / folders
+    inside.mkdir(parents=True)
+    runner = NoReportRunner() if runner_name == "gdunit4" else GutNoReportRunner()
+    assert run_mutation(str(_gd(inside)), str(inside), runner) == 2
+    assert capsys.readouterr().err.endswith(
+        f"error: {inside} is not a Godot project, so your tests did not run.\n"
+        f'  The project is above it. Pass --project "{tmp_path.resolve()}".\n'
+    )
+
+
+def test_a_project_inside_another_project_still_gets_the_addon_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inner = tmp_path / "demo"
+    inner.mkdir()
+    for folder in (tmp_path, inner):
+        (folder / "project.godot").write_text("", encoding="utf-8")
+    assert run_mutation(str(_gd(inner)), str(inner), NoReportRunner()) == 2
+    err = capsys.readouterr().err
+    assert "GdUnit4 addon was not found" in err and "--project" not in err
+
+
+def test_the_hint_names_the_nearest_project_above(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    demo = tmp_path / "demo"
+    inside = demo / "scripts"
+    inside.mkdir(parents=True)
+    for folder in (tmp_path, demo):
+        (folder / "project.godot").write_text("", encoding="utf-8")
+    assert run_mutation(str(_gd(inside)), str(inside), NoReportRunner()) == 2
+    assert f'Pass --project "{demo.resolve()}".' in capsys.readouterr().err
+
+
 def test_run_mutation_no_report_with_addon_present_is_generic_baseline_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1039,9 +1437,39 @@ def test_list_mutants_prints_every_mutant_and_returns_zero(
     assert rc == 0
     out = capsys.readouterr().out
     assert out.startswith("3 mutants for ")
-    assert f"  {path}:2:11  comparison  > -> >=" in out  # exact loc + format for the '>' mutant
+    # The location is POSIX-normalized (forward slashes) regardless of host OS — never
+    # `f"{path}"`, which renders backslashes on Windows (AGENTS.md's platform-path-rendering trap).
+    assert f"  {path.as_posix()}:2:11  comparison  > -> >=" in out  # exact loc for the '>' mutant
     assert "boolean  and -> or" in out
     assert "comparison  < -> <=" in out
+
+
+def test_list_mutants_header_and_locations_agree_on_posix_separators(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # On Windows, the header used to print the raw (often forward-slash, as-typed) source path
+    # while every per-mutant line printed `str(Path(source_path))` (the OS separator) — one
+    # console listing, disagreeing with itself. Both must now render the same POSIX path, and a
+    # leading "./" (pathlib's own normal form) must vanish from both alike. Built from relpath
+    # rather than os.chdir(): a global cwd change breaks mutmut's mutated-module resolution (see
+    # tests/test_mutation_baseline_inputs.py), so this stays chdir-free like every other test here.
+    #
+    # `tmp_path` is deliberately not used: `os.path.relpath` defaults its `start` to the cwd and
+    # raises `ValueError` when that cwd is on a different drive than the target, which is exactly
+    # how a hosted Windows runner's checkout (`D:`) and `tmp_path` (`%TEMP%`, `C:`) commonly land —
+    # see `test_an_ordinary_file_is_named_once_and_only_once` for the same trap. `cwd_scratch_dir`
+    # makes its folder under the working directory, same drive as the cwd by construction.
+    with cwd_scratch_dir() as scratch:
+        path = _gd(scratch)
+        rel = Path(os.path.relpath(str(path))).as_posix()
+        dotted = f"./{rel}"
+        rc = list_mutants(dotted)
+        assert rc == 0
+        out = capsys.readouterr().out
+        header = out.splitlines()[0].split(" mutants for ", 1)[1].rstrip(":")
+        locs = {line.strip().split(":", 1)[0] for line in out.splitlines()[1:] if line.strip()}
+        assert header == rel  # the leading "./" is normalized away too
+        assert locs == {rel}  # header and every per-mutant line agree, both POSIX
 
 
 def test_list_mutants_marks_ignored_and_warns_on_unknown_operator(
@@ -1121,8 +1549,6 @@ def test_main_dry_run_lists_every_ignored_flag_in_order(
             "g",
             "--tests",
             "t",
-            "--report-path",
-            "r",
             "--timeout",
             "1",
             "--require-clean",
@@ -1134,7 +1560,7 @@ def test_main_dry_run_lists_every_ignored_flag_in_order(
     # the ", " join, so a mutated label or a dropped flag is caught.
     assert capsys.readouterr().err.strip() == (
         "note: --dry-run runs no tests, so --project, --runner, --command, --godot, --tests, "
-        "--report-path, --timeout, --require-clean, --json are ignored"
+        "--timeout, --require-clean, --json are ignored"
     )
 
 
@@ -1144,6 +1570,41 @@ def test_main_dry_run_singular_message_for_one_ignored_flag(
     path = _gd(tmp_path)
     main(["run", str(path), "--dry-run", "--json", "j"])
     assert capsys.readouterr().err.strip() == "note: --dry-run runs no tests, so --json is ignored"
+
+
+def test_dry_run_at_the_default_coverage_analysis_is_not_flagged_as_ignored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # main()'s "ignored flags" note compares args.coverage_analysis against a default that has to
+    # match build_parser's own `--coverage-analysis` default (gdmutant/cli.py's
+    # `_COVERAGE_ANALYSIS_DEFAULT`, read by both). Left at the default, --coverage-analysis must
+    # not appear in the note: if the two ever drift apart, this starts failing.
+    path = _gd(tmp_path)
+    main(["run", str(path), "--dry-run"])
+    assert "--coverage-analysis" not in capsys.readouterr().err
+
+
+def test_dry_run_flags_a_non_default_coverage_analysis_as_ignored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The other side of the same pin: an explicit, non-default --coverage-analysis must show up
+    # in the note, so a default silently changed to "all"/"per-file" would stop being reported.
+    path = _gd(tmp_path)
+    main(["run", str(path), "--dry-run", "--coverage-analysis", "all"])
+    assert "--coverage-analysis" in capsys.readouterr().err
+
+
+def test_dry_run_flags_a_non_default_progress_style_as_ignored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # --progress is the one ignored-flags entry with no existing coverage of this direction:
+    # --godot/--tests get it from test_main_dry_run_lists_every_ignored_flag_in_order, and
+    # --coverage-analysis from the pair above. This closes that gap: an explicit, non-default
+    # --progress must show up in the note, pinning it against build_parser's own default
+    # (gdmutant/cli.py's `_PROGRESS_DEFAULT`, read by both call sites).
+    path = _gd(tmp_path)
+    main(["run", str(path), "--dry-run", "--progress", "plain"])
+    assert "--progress" in capsys.readouterr().err
 
 
 def test_parser_run_subcommand() -> None:
@@ -1163,6 +1624,39 @@ def test_parser_prog_and_description() -> None:
     assert parser.description == "Mutation testing for GDScript (and, in time, other languages)."
 
 
+def test_top_level_help_points_to_run_help_and_the_quickstart() -> None:
+    # The top-level help lists the subcommands but not the run options, so it says where they are.
+    # Whole lines, so text added around either pointer line is caught, not just text inside it.
+    lines = build_parser().format_help().splitlines()
+    assert lines[-2:] == [
+        "Run options: gdmutant run --help",
+        "First time here? The README Quickstart: https://github.com/kphutt/gdmutant#quickstart",
+    ]
+
+
+def test_top_level_help_pointer_follows_the_subcommand_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The pointer is an epilog: it comes after the usage and the subcommands, not before them.
+    # Wide COLUMNS, as in test_parser_help_text, so the subcommand line never wraps when narrow.
+    monkeypatch.setenv("COLUMNS", "200")
+    text = build_parser().format_help()
+    assert text.index("run --help") > text.index("mutate GDScript files and report survivors")
+
+
+def test_run_help_is_unchanged_by_the_top_level_epilog() -> None:
+    # Pin the other half of the pair: `run --help` carries no top-level pointer text.
+    sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert "Quickstart" not in sub.choices["run"].format_help()
+
+
+def test_the_jobs_help_names_what_a_worker_copy_leaves_out() -> None:
+    sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    text = next(a for a in sub.choices["run"]._actions if "--jobs" in a.option_strings).help
+    assert text is not None and text.startswith("evaluate N mutants in parallel")
+    assert "except every .git and any link that can't be followed" in text
+
+
 def test_parser_defaults() -> None:
     # The parsed Namespace pins each argument's default (public API — a mutant that drops or nulls
     # a default is caught here).
@@ -1171,13 +1665,27 @@ def test_parser_defaults() -> None:
     assert args.tests == "res://test"
     assert args.project is None
     assert args.json_path is None
+    assert args.html_path is None
     assert args.dry_run is False
-    # --report-path defaults to None so the per-runner default (gdunit4 vs gut) is resolved in main.
-    assert args.report_path is None
+    assert not hasattr(args, "report_path")  # no --report-path flag; the runner picks it itself
     assert args.timeout is None  # default: derived per-mutant from the baseline run time
     assert args.require_clean is False
     assert args.runner is None  # no silent default — main() refuses a real run without one
     assert args.test_command is None
+    assert args.since is None  # whole-file run, not diff-scoped
+    assert args.exclude is None
+    assert args.report is None  # no extra report (e.g. step-summary) by default
+    assert args.jobs == "1"  # serial by default
+    assert args.trust_config is False  # a project's own config can't self-grant trust
+    # Coverage analysis defaults to off (every mutant runs the whole suite). See
+    # `_COVERAGE_ANALYSIS_DEFAULT` in gdmutant/cli.py, which this pins from the outside, and the
+    # two `test_dry_run_*_coverage_analysis_*` tests above, which pin its two call sites (the
+    # argparse default and the --dry-run "ignored flags" note) against each other.
+    assert args.coverage_analysis == CoverageAnalysis.OFF.value
+    assert args.coverage_self_check == str(SELF_CHECK_SAMPLE)
+    # --progress's default ("auto") is deliberately not pinned here: it only changes how much the
+    # run narrates itself on stderr (heartbeat cadence), never a report, an exit code, or which
+    # mutants run — formatting, not behavior.
 
 
 def test_parser_rejects_an_unknown_runner() -> None:
@@ -1221,14 +1729,19 @@ def test_parser_help_text(
         "test command for --runner command (exit 0 = pass), e.g. 'godot --headless --script res://tests/run_tests.gd'",  # noqa: E501
         "the Godot executable (default: godot)",
         "the test directory (gdunit4's -a / gut's -gdir) (default: res://test)",
-        "JUnit-XML report path, relative to the project dir (default: per runner: gdunit4 reports/report_1/results.xml, gut reports/gut_results.xml)",  # noqa: E501
-        "per-mutant test-run timeout, in seconds (default: derived from the baseline run: 10x its wall-clock, so a hanging mutant is caught in seconds, not minutes)",  # noqa: E501
+        "seconds allowed for the unmutated suite, the coverage marker run and each mutant "
+        "(default: 600 for the first two, and derived from the baseline for a mutant)",
         "refuse to run if the source file has uncommitted git changes (default: warn only)",
-        "write the Stryker JSON report here (use - for stdout; bare --json defaults to a "
-        "timestamped filename)",
+        "write the mutation-testing-elements JSON report here (use - for stdout; bare "
+        "--json defaults to a timestamped filename)",
         "list the mutants without running any tests (no Godot needed)",
     ):
         assert f"{expected}\n" in run_help
+    assert "--report-path" not in run_help  # the flag is gone, not just undocumented
+    # --jobs' help is too long to pin whole at this width, but the one claim in it that is about
+    # behaviour rather than wording has to stay true: the per-mutant budget does not scale with N
+    # any more, which is the whole reason N hanging mutants stopped costing N budgets.
+    assert "does not depend on N" in run_help
 
 
 def test_main_dispatches_run_with_injected_runner(
@@ -1273,16 +1786,26 @@ def test_load_config_absent_returns_empty(tmp_path: Path) -> None:
 def test_load_config_maps_flag_named_keys_to_dests(tmp_path: Path) -> None:
     cfg = tmp_path / ".gdmutant.toml"
     cfg.write_text(
-        'project = "p"\ncommand = "c"\nreport-path = "r"\ntimeout = 30\nrequire-clean = true\n',
+        'project = "p"\ncommand = "c"\ntimeout = 30\nrequire-clean = true\n',
         encoding="utf-8",
     )
     assert _load_config(cfg) == {
         "project": "p",
         "test_command": "c",  # `command` maps to the test_command dest
-        "report_path": "r",
         "timeout": 30,
         "require_clean": True,
     }
+
+
+def test_load_config_warns_on_removed_report_path_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `report-path` is no longer a recognized config key — it warns and is skipped, same as any
+    # other unknown key, rather than being silently accepted and then ignored.
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_text('report-path = "r"\n', encoding="utf-8")
+    assert _load_config(cfg) == {}
+    assert "unknown key 'report-path'" in capsys.readouterr().err
 
 
 def test_load_config_warns_and_skips_unknown_keys(
@@ -1292,6 +1815,23 @@ def test_load_config_warns_and_skips_unknown_keys(
     cfg.write_text('godot = "g"\nnope = 1\n', encoding="utf-8")
     assert _load_config(cfg) == {"godot": "g"}
     assert "unknown key 'nope'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_load_config_reads_a_file_with_a_byte_order_mark(tmp_path: Path, newline: str) -> None:
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_bytes(f'godot = "g"{newline}tests = "é"{newline}'.encode("utf-8-sig"))
+    assert _load_config(cfg) == {"godot": "g", "tests": "é"}
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "cp1252"])
+def test_load_config_refuses_a_file_that_is_not_utf8(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], encoding: str
+) -> None:
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_bytes('# geprüft\ngodot = "g"\n'.encode(encoding))
+    assert _load_config(cfg) is None
+    assert f"error: cannot read {cfg}: 'utf-8' codec can't decode" in capsys.readouterr().err
 
 
 def test_load_config_rejects_malformed_toml(
@@ -1314,7 +1854,6 @@ def test_load_config_rejects_bad_typed_values(tmp_path: Path) -> None:
         ("t6", "command = true"),  # string setting as bool
         ("t7", "godot = 456"),  # string setting as int
         ("t8", "tests = false"),  # string setting as bool
-        ("t9", "report-path = 789"),  # string setting as int
     ):
         cfg = tmp_path / f"{name}.toml"
         cfg.write_text(body, encoding="utf-8")
@@ -1431,20 +1970,21 @@ def test_main_constructs_runner_with_test_path_and_godot(
             "res://custom",
         ]
     )
-    # report_path/timeout are passed too — defaulted here (not on the command line).
+    # timeout is passed too — defaulted here (not on the command line). No report_path kwarg: with
+    # no --report-path flag, main() no longer threads one through — GdUnit4Runner's own dataclass
+    # default (DEFAULT_REPORT_PATH) applies.
     assert captured == {
         "test_path": "res://custom",
         "godot": "godot4",
-        "report_path": "reports/report_1/results.xml",
         "timeout": 600.0,
+        "exclude_tests": (),
+        "keep_going": False,
     }
 
 
-def test_main_threads_report_path_and_timeout_to_runner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # --report-path and --timeout must reach the GdUnit4Runner (both kwargs, parsed values; the
-    # timeout coerced to float). A mutant that drops either kwarg or skips the type= coercion fails.
+def test_main_threads_timeout_to_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # --timeout must reach the GdUnit4Runner (parsed value, coerced to float). A mutant that drops
+    # the kwarg or skips the type= coercion fails.
     path = _gd(tmp_path)
     captured: dict[str, object] = {}
 
@@ -1461,13 +2001,11 @@ def test_main_threads_report_path_and_timeout_to_runner(
             str(tmp_path),
             "--runner",
             "gdunit4",
-            "--report-path",
-            "out/custom.xml",
             "--timeout",
             "42",
         ]
     )
-    assert captured["report_path"] == "out/custom.xml"
+    assert "report_path" not in captured  # no longer threaded by main() at all
     assert captured["timeout"] == 42.0 and isinstance(captured["timeout"], float)
 
 
@@ -1614,12 +2152,13 @@ def test_main_command_runner_builds_from_shlex_split_command(
     assert captured["timeout"] == 30.0
 
 
-def test_main_gut_runner_builds_from_tests_godot_and_default_report_path(
+def test_main_gut_runner_builds_from_tests_and_godot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # --runner gut builds a GutRunner from --tests (-> test_dir) and --godot, defaulting report_path
-    # to GUT's own layout (reports/gut_results.xml, NOT GdUnit4's), and must NOT build a
-    # GdUnit4Runner. Pins the peer-adapter wiring (ADR-0011).
+    # --runner gut builds a GutRunner from --tests (-> test_dir) and --godot, threading no
+    # report_path (no --report-path flag; GUT's own dataclass default, reports/gut_results,
+    # applies), and must NOT build a GdUnit4Runner. Pins the peer-adapter
+    # wiring (ADR-0011).
     path = _gd(tmp_path)
     captured: dict[str, object] = {}
 
@@ -1650,37 +2189,8 @@ def test_main_gut_runner_builds_from_tests_godot_and_default_report_path(
     assert captured == {
         "test_dir": "res://gut_test",
         "godot": "godot4",
-        "report_path": "reports/gut_results.xml",  # GUT's default layout, not report_1/results.xml
         "timeout": 600.0,
     }
-
-
-def test_main_gut_runner_honours_an_explicit_report_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # An explicit --report-path overrides GUT's default (proves the `args.report_path or DEFAULT`
-    # resolution passes the user's value through, not the default).
-    path = _gd(tmp_path)
-    captured: dict[str, object] = {}
-
-    def fake_gut_runner(**kwargs: object) -> RecordingRunner:
-        captured.update(kwargs)
-        return RecordingRunner()
-
-    monkeypatch.setattr(cli, "GutRunner", fake_gut_runner)
-    main(
-        [
-            "run",
-            str(path),
-            "--project",
-            str(tmp_path),
-            "--runner",
-            "gut",
-            "--report-path",
-            "out/gut.xml",
-        ]
-    )
-    assert captured["report_path"] == "out/gut.xml"
 
 
 def test_main_command_runner_requires_the_command_flag(
@@ -1794,14 +2304,51 @@ def test_split_command_windows_rewrites_msys_drive_path(monkeypatch: pytest.Monk
     ]
 
 
-def test_split_command_windows_unbalanced_quote_still_raises(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("command", "words"),
+    [
+        ('godot --path="C:/My Game" -s run.gd', ["godot", "--path=C:/My Game", "-s", "run.gd"]),
+        (r'godot --path="C:\My Game"\sub', ["godot", r"--path=C:\My Game\sub"]),
+        ("'C:/My Game/godot.exe' --headless", ["C:/My Game/godot.exe", "--headless"]),
+        (r"D:\Games\O'Brien\godot.exe -s a.gd", [r"D:\Games\O'Brien\godot.exe", "-s", "a.gd"]),
+        ('"/c/My Games/godot.exe"', [r"C:\My Games\godot.exe"]),
+        ('  godot   ""  ', ["godot", ""]),
+        ("godot\t-s\r\na.gd\n", ["godot", "-s", "a.gd"]),
+        ("godot\n'' -s", ["godot", "", "-s"]),
+        ("C:\\My\u3000Game\\godot.exe -s", ["C:\\My\u3000Game\\godot.exe", "-s"]),
+        ("godot --path=C:\\My\u00a0", ["godot", "--path=C:\\My\u00a0"]),
+        ("godot \u3000x", ["godot", "\u3000x"]),
+        ("X:/godot.exe -s X", ["X:/godot.exe", "-s", "X"]),
+        ("""godot '--json={"a":1}'""", ["godot", '--json={"a":1}']),
+        (r'"C:\My Game\" -s', ["C:\\My Game\\", "-s"]),
+    ],
+)
+def test_split_command_windows_reads_quotes_anywhere_in_a_word(
+    monkeypatch: pytest.MonkeyPatch, command: str, words: list[str]
 ) -> None:
-    # Switching to posix=False on Windows must not lose the unbalanced-quote guard the CLI relies on
-    # to return a clean exit-2 (rather than a raw traceback).
     monkeypatch.setattr(cli.os, "name", "nt")
-    with pytest.raises(ValueError, match="No closing quotation"):
-        cli._split_command('godot "unterminated')
+    assert cli._split_command(command) == words
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'godot "unterminated',
+        "godot 'unterminated",
+        'godot --path="C:/My Game',
+        "'C:/My Game'/godot.exe",
+    ],
+)
+def test_split_command_windows_unbalanced_quote_still_raises(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    # The Windows split must keep the unbalanced-quote guard the CLI relies on to return a clean
+    # exit-2 (rather than a raw traceback).
+    monkeypatch.setattr(cli.os, "name", "nt")
+    with pytest.raises(
+        ValueError, match="^No closing quotation, or text right after a closing single quote$"
+    ):
+        cli._split_command(command)
 
 
 def test_main_command_without_runner_command_is_flagged_not_dropped(
@@ -1972,7 +2519,7 @@ def test_run_mutation_warns_on_dirty_tree_but_proceeds(
     path.write_text("func f(a, b) -> bool:\n\treturn a >= b and a < b\n", encoding="utf-8")  # dirty
     rc = run_mutation(str(path), str(repo), MarkerRunner(str(path), "ZZZ"))
     assert rc == 0  # warned, then ran
-    assert _dirty_warning(str(path)) in capsys.readouterr().err
+    assert _dirty_warning(Path(path).as_posix()) in capsys.readouterr().err
 
 
 def test_run_mutation_no_warning_on_clean_tree(
@@ -1995,7 +2542,7 @@ def test_run_mutation_require_clean_refuses_dirty_tree(
     path.write_text("func f(a, b) -> bool:\n\treturn a >= b\n", encoding="utf-8")  # dirty
     rc = run_mutation(str(path), str(repo), RunBoomRunner(), require_clean=True)
     assert rc == 2
-    assert capsys.readouterr().err == _require_clean_error(str(path)) + "\n"
+    assert capsys.readouterr().err == _require_clean_error(Path(path).as_posix()) + "\n"
 
 
 def test_run_mutation_require_clean_allows_clean_tree(
@@ -2157,6 +2704,24 @@ def test_expand_sources_exclude_glob_drops_matching_files_and_notes_count(
     assert "excluded 1 file(s) matching --exclude" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("path", "pattern", "matches"),
+    [
+        ("vendor/lib.gd", "*/vendor/*", True),  # scanning `.` puts nothing before the folder
+        ("vendor/lib.gd", "vendor/*", True),
+        ("game/vendor/lib.gd", "*/vendor/*", True),
+        ("my_vendor/lib.gd", "*/vendor/*", False),
+        ("game/vendor/lib.gd", "vendor/*", False),
+        ("game/lib.gd", "lib.gd", True),
+        ("game/lib.gd", "[!g]*/*", False),  # the slash we add is itself not a `g`
+    ],
+)
+def test_an_exclude_glob_finds_a_folder_at_any_depth(
+    path: str, pattern: str, matches: bool
+) -> None:
+    assert cli._matches_glob(path, ["other.gd", pattern]) is matches
+
+
 def test_expand_sources_exclude_does_not_touch_explicitly_named_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2212,7 +2777,12 @@ def test_main_exclude_flag_combines_with_config(
     # config drops a.gd; CLI drops c.gd → only b.gd is listed.
     assert main(["run", str(tmp_path), "--dry-run", "--exclude", "c.gd"]) == 0
     out = capsys.readouterr().out
-    assert b in out and a not in out and str(tmp_path / "c.gd") not in out
+    # --dry-run's console listing is POSIX-normalized regardless of host OS.
+    assert (
+        Path(b).as_posix() in out
+        and Path(a).as_posix() not in out
+        and (tmp_path / "c.gd").as_posix() not in out
+    )
 
 
 def test_load_config_rejects_non_list_exclude(
@@ -2252,6 +2822,21 @@ def test_default_project_dir_dir_target_vs_file_target(tmp_path: Path) -> None:
         tmp_path
     )  # a dir IS the project
     assert cli._default_project_dir([a], [a]) == str(Path(a).resolve().parent)  # a file -> its dir
+    elsewhere = str(tmp_path / "other" / "c.gd")
+    several = [a, elsewhere]  # the first file's folder, not the last one's
+    assert cli._default_project_dir(several, several) == str(Path(a).resolve().parent)
+
+
+def test_a_folder_named_like_a_script_is_skipped_not_treated_as_a_named_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / "odd.gd"
+    folder.mkdir()
+    (tmp_path / "ok.gd").write_text("func f(a):\n\treturn a > 1\n", encoding="utf-8")
+    assert main(["run", str(tmp_path), str(folder), "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert "skipped 1 directory file(s)" in captured.err
+    assert "ok.gd" in captured.out
 
 
 def test_run_mutation_paths_aggregates_and_writes_merged_report(
@@ -2264,7 +2849,27 @@ def test_run_mutation_paths_aggregates_and_writes_merged_report(
     out = capsys.readouterr().out
     assert "2 files:" in out and "Mutation score:" in out  # per-file breakdown + one aggregate
     data = json.loads(report.read_text(encoding="utf-8"))
-    assert set(data["files"]) == {a, b}  # one merged report keyed by path
+    # Report keys are POSIX-normalized regardless of host OS.
+    assert set(data["files"]) == {Path(a).as_posix(), Path(b).as_posix()}
+
+
+def test_per_file_score_lines_and_survivor_blocks_agree_on_posix_separators(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The "N files:" per-file score lines and the survivor blocks below them are one report, printed
+    # by two different modules (cli.py and engine/explain.py). On Windows the score line used to
+    # render the host separator while the report's own `files` keys were already POSIX -- one report
+    # disagreeing with itself, the shape AGENTS.md names. Both render POSIX now. `sub/b.gd` is the
+    # nested source from `_multi_project`, so it actually carries a separator to get wrong.
+    a, b = _multi_project(tmp_path)
+    rc = cli.run_mutation_paths([a, b], str(tmp_path), RecordingRunner())
+    assert rc == 0
+
+    out = capsys.readouterr().out
+    for source in (a, b):
+        # Built via as_posix(), never a hardcoded separator: a literal is unsatisfiable on one OS.
+        assert f"  {Path(source).as_posix()}: " in out
+    assert str(Path(b)) not in out or os.sep == "/"  # no host-separator rendering on Windows
 
 
 def test_all_survived_warning_fires_on_a_multi_file_run_with_no_kills(
@@ -2342,7 +2947,8 @@ def test_main_dry_run_lists_each_file_under_a_directory(
     a, b = _multi_project(tmp_path)
     assert main(["run", str(tmp_path), "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert a in out and b in out  # every .gd under the dir is listed
+    # --dry-run's console listing is POSIX-normalized regardless of host OS.
+    assert Path(a).as_posix() in out and Path(b).as_posix() in out  # every .gd under the dir
 
 
 def test_run_mutation_paths_dirty_tree_warns_or_refuses(
@@ -2383,6 +2989,18 @@ def test_drop_unparseable_partitions_by_readability_and_parse(tmp_path: Path) ->
     assert set(dropped) == {str(bad_parse), str(bad_read)}
 
 
+def test_a_script_with_a_byte_order_mark_is_read_like_any_other(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Some Windows editors put a mark at the start of a file. Godot skips it, and so does gdmutant,
+    # both in one file named on the command line and in a directory.
+    script = tmp_path / "marked.gd"
+    script.write_bytes(b"\xef\xbb\xbfvar a = 1 > 2\n")
+    assert list_mutants(str(script)) == 0
+    assert "marked.gd:1:11" in capsys.readouterr().out.replace("\\", "/")
+    assert cli._drop_unparseable([str(script)]) == ([str(script)], [])
+
+
 def test_main_dry_run_skips_an_unparseable_file_in_a_directory(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2395,6 +3013,12 @@ def test_main_dry_run_skips_an_unparseable_file_in_a_directory(
     assert "ok.gd:" in out.out  # the good file is still listed
     assert "skipped 1 directory file(s) gdtoolkit couldn't parse" in out.err
     assert "bad.gd" in out.err
+    # Found by expanding the directory, not typed, so it is POSIX-normalized like every other
+    # reported path. On POSIX the two forms are equal and the second check is skipped.
+    bad = tmp_path / "bad.gd"
+    assert f"  {bad.as_posix()}" in out.err
+    if str(bad) != bad.as_posix():
+        assert str(bad) not in out.err
 
 
 def test_main_real_run_skips_unparseable_and_mutates_the_rest(
@@ -2458,14 +3082,7 @@ _TWO_LINE_SRC = "func f(x) -> bool:\n\treturn x > 0\nfunc g(x) -> bool:\n\tretur
 
 def _repo_with_committed(tmp_path: Path, name: str, text: str) -> str:
     """A git repo with `name` committed at HEAD; returns the file path."""
-    _git(tmp_path, "init")
-    _git(tmp_path, "config", "user.email", "t@example.com")
-    _git(tmp_path, "config", "user.name", "Test")
-    path = tmp_path / name
-    path.write_text(text, encoding="utf-8")
-    _git(tmp_path, "add", name)
-    _git(tmp_path, "commit", "-m", "base")
-    return str(path)
+    return str(_copy_of_committed_repo(tmp_path, name, text))
 
 
 def test_changed_lines_maps_the_modified_line(tmp_path: Path) -> None:
@@ -2474,6 +3091,68 @@ def test_changed_lines_maps_the_modified_line(tmp_path: Path) -> None:
     Path(path).write_text(_TWO_LINE_SRC.replace("x > 0", "x > 1"), encoding="utf-8")
     changed = cli._changed_lines("HEAD", [path])
     assert changed == {str(Path(path).resolve()): {2}}  # the +side of the diff, line 2 only
+
+
+@pytest.mark.parametrize(
+    ("config", "attributes"),
+    [
+        ("[color]\n\tui = always\n", ""),
+        ("[diff]\n\texternal = echo\n", ""),
+        ("[diff]\n\tinterHunkContext = 5\n", ""),
+        ('[diff "gd"]\n\ttextconv = echo\n', "*.gd diff=gd\n"),
+        ("", "*.gd -diff\n"),
+    ],
+    ids=["color", "external tool", "joined hunks", "text converter", "binary attribute"],
+)
+def test_changed_lines_ignores_the_users_git_diff_settings(
+    tmp_path: Path, config: str, attributes: str
+) -> None:
+    """Each setting used to hide the changed lines, so ``--since`` passed with nothing tested, or
+    (joined hunks) to add the unchanged line between two changes."""
+    path = _repo_with_committed(tmp_path, "f.gd", _TWO_LINE_SRC)
+    git_dir = Path(path).parent / ".git"
+    with (git_dir / "config").open("a", encoding="utf-8") as file:
+        file.write("\n" + config)
+    (git_dir / "info").mkdir(exist_ok=True)
+    (git_dir / "info" / "attributes").write_text(attributes, encoding="utf-8")
+    changed_source = _TWO_LINE_SRC.replace("x > 0", "x > 1").replace("x < 0", "x < 1")
+    Path(path).write_text(changed_source, encoding="utf-8")
+    assert cli._changed_lines("HEAD", [path]) == {str(Path(path).resolve()): {2, 4}}
+
+
+def test_changed_lines_ignores_diff_options_in_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # git lets this variable win over --unified=0, and every line near a change then looked changed.
+    path = _repo_with_committed(tmp_path, "f.gd", _TWO_LINE_SRC)
+    Path(path).write_text(_TWO_LINE_SRC.replace("x > 0", "x > 1"), encoding="utf-8")
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=3")
+    assert cli._changed_lines("HEAD", [path]) == {str(Path(path).resolve()): {2}}
+
+
+def test_changed_lines_reads_a_diff_whose_content_the_code_page_cannot_decode(
+    tmp_path: Path,
+) -> None:
+    """``git diff`` prints the file's content, so --since has to survive a byte in it that the
+    machine's code page cannot decode.
+
+    0x8F is that byte everywhere this suite runs: cp1252 has no character for it, and it is not
+    valid UTF-8 either, so a strict decode fails on Windows and on Linux alike. Letting subprocess
+    pick the encoding means the failure happens inside its reader thread, where it does not
+    propagate -- `subprocess.run` returns with stdout set to None, and the line below raises
+    TypeError from inside the regex instead of reporting the changed line. The decode policy is in
+    `engine.runner.CAPTURE_ENCODING`; `test_subprocess_decoding.py` holds the rest of this story.
+    """
+    path = _repo_with_committed(tmp_path, "f.gd", _TWO_LINE_SRC)
+    # Line 2 only, as in the test above, but holding a raw byte rather than text. Edited through
+    # the file's own bytes so the line endings git committed are kept and the diff stays one line
+    # wide on every platform. The byte itself is defined once, in the module that owns this rule.
+    source = Path(path)
+    source.write_bytes(source.read_bytes().replace(b"x > 0", b"x > " + UNDECODABLE))
+
+    changed = cli._changed_lines("HEAD", [path])
+
+    assert changed == {str(Path(path).resolve()): {2}}
 
 
 def test_changed_lines_ignores_leaked_hook_git_env(
@@ -2562,8 +3241,6 @@ def test_changed_lines_treats_an_untracked_new_file_as_fully_changed(tmp_path: P
     # git diff is silent on a never-`git add`-ed file, so a brand-new .gd must be treated as fully
     # changed (every line new), not silently skipped as "no changes". Flagged in review of #61.
     _git(tmp_path, "init")
-    _git(tmp_path, "config", "user.email", "t@example.com")
-    _git(tmp_path, "config", "user.name", "Test")
     (tmp_path / "committed.gd").write_text("func a():\n\tpass\n", encoding="utf-8")
     _git(tmp_path, "add", "committed.gd")
     _git(tmp_path, "commit", "-m", "base")
@@ -2637,7 +3314,8 @@ def test_main_since_no_changes_writes_an_empty_report_to_stdout(
     captured = capsys.readouterr()
     data = json.loads(captured.out)
     assert data["schemaVersion"] == "2"
-    entry = data["files"][path]  # the file is present, so `files[<path>]` needs no special case
+    # Report keys are POSIX-normalized regardless of host OS.
+    entry = data["files"][Path(path).as_posix()]  # the file is present, no special case needed
     assert entry["mutants"] == []
     assert entry["language"] == "gdscript"
     assert entry["source"] == Path(path).read_text(encoding="utf-8")
@@ -2656,7 +3334,8 @@ def test_main_since_no_changes_lists_every_given_file(
     _git(tmp_path, "commit", "-m", "add g.gd")
     assert main(["run", first, str(second), "--since", "HEAD", "--json", "-"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert set(data["files"]) == {first, str(second)}
+    # Report keys are POSIX-normalized regardless of host OS.
+    assert set(data["files"]) == {Path(first).as_posix(), second.as_posix()}
     assert all(entry["mutants"] == [] for entry in data["files"].values())
 
 
@@ -2669,7 +3348,9 @@ def test_main_since_no_changes_writes_an_empty_report_to_a_file(
     report = tmp_path / "r.json"
     page = tmp_path / "r.html"
     assert main(["run", path, "--since", "HEAD", "--json", str(report), "--html", str(page)]) == 0
-    assert json.loads(report.read_text(encoding="utf-8"))["files"][path]["mutants"] == []
+    # Report keys are POSIX-normalized regardless of host OS.
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["files"][Path(path).as_posix()]["mutants"] == []
     assert "<html" in page.read_text(encoding="utf-8")
     assert "Wrote report to" in capsys.readouterr().out
 
@@ -2681,8 +3362,6 @@ def test_main_since_no_changes_relativizes_the_html_report_to_the_project(
     # page are relative to the project root, not absolute ones carrying the author's directory
     # layout. This is also what pins that the no-change path resolves the project dir at all.
     _git(tmp_path, "init")
-    _git(tmp_path, "config", "user.email", "t@example.com")
-    _git(tmp_path, "config", "user.name", "Test")
     source = tmp_path / "src" / "f.gd"
     source.parent.mkdir()
     source.write_text(_TWO_LINE_SRC, encoding="utf-8")
@@ -2740,10 +3419,12 @@ def test_main_since_no_changes_emits_the_job_summary_when_asked(
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     path = _repo_with_committed(tmp_path, "f.gd", _TWO_LINE_SRC)
     assert main(["run", path, "--since", "HEAD", "--json", "-", "--report", "step-summary"]) == 0
-    assert json.loads(capsys.readouterr().out)["files"][path]["mutants"] == []
+    # Report keys are POSIX-normalized regardless of host OS.
+    data = json.loads(capsys.readouterr().out)
+    assert data["files"][Path(path).as_posix()]["mutants"] == []
     written = summary.read_text(encoding="utf-8")
     assert "gdmutant: mutation report" in written
-    assert "No surviving mutants" in written
+    assert written.endswith("\n\nThis run had no mutants to test.\n")
 
 
 def test_main_since_no_changes_without_the_flag_writes_no_job_summary(
@@ -2779,6 +3460,31 @@ def test_main_since_no_changes_warns_about_a_malformed_ignore_pragma(
     path = _repo_with_committed(tmp_path, "f.gd", source)
     assert main(["run", path, "--since", "HEAD", "--json", "-"]) == 0
     assert "names an unknown operator" in capsys.readouterr().err
+
+
+def test_an_ignore_comment_that_hides_nothing_is_warned_about(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good, bad = tmp_path / "good.gd", tmp_path / "bad.gd"
+    good.write_text("func f(a, b) -> bool:\n\treturn a > b\n", encoding="utf-8")
+    bad.write_text(
+        "func f(a, b) -> bool:\n\t# gdmutant: ignore\n\treturn a > b  # gdmutant: ignore[]\n"
+        "func g(a, b) -> bool:\n\treturn a > b  # gdmutant: ignore[typo]\n",
+        encoding="utf-8",
+    )
+    assert main(["run", str(good), str(bad), "--dry-run"]) == 0
+    end = (
+        "it suppresses nothing "
+        "(name a real operator, or drop the brackets to ignore the whole line)."
+    )
+    assert [x for x in capsys.readouterr().err.splitlines() if x.startswith("warning: ")] == [
+        f"warning: the gdmutant comment on line 2 of {bad.as_posix()} suppresses nothing. "
+        "Write '# gdmutant: ignore' or '# gdmutant: ignore[operator]' at the end of the "
+        "line of code it is for.",
+        f"warning: '# gdmutant: ignore[]' on line 3 of {bad.as_posix()} has empty brackets: {end}",
+        f"warning: '# gdmutant: ignore[typo]' on line 5 of {bad.as_posix()} names an unknown "
+        f"operator: {end}",
+    ]
 
 
 #: A source whose ignore pragma names an operator that does not exist — the warning is about the
@@ -2924,7 +3630,8 @@ def test_run_mutation_with_changed_scopes_the_real_run(
     )
     assert rc == 0
     data = json.loads(report.read_text(encoding="utf-8"))
-    lines = {m["location"]["start"]["line"] for m in data["files"][str(path)]["mutants"]}
+    # Report keys are POSIX-normalized regardless of host OS.
+    lines = {m["location"]["start"]["line"] for m in data["files"][path.as_posix()]["mutants"]}
     assert lines == {2}  # only the changed line was mutated
 
 
@@ -3007,8 +3714,8 @@ def test_auto_drops_to_the_quiet_cadence_under_ci_even_on_a_tty(
 
 
 def test_ci_detection_wants_the_exact_string_true(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Infection's test, and the reason it is the right one: `CI=false` is set by real systems, and
-    # treating mere presence as truth would misread it.
+    # One PHP tester's test, and the reason it is the right one: `CI=false` is set by real
+    # systems, and treating mere presence as truth would misread it.
     monkeypatch.setattr(cli.sys, "stderr", _FakeStderr(tty=True))
     _no_ci(monkeypatch)
     monkeypatch.setenv("CI", "false")
@@ -3247,7 +3954,195 @@ def test_a_config_supplied_project_is_refused_alone_with_no_trust_flag(
     rc = cli.main(["run", source])
 
     assert rc == 2
+    err = capsys.readouterr().err
+    assert "sets 'project'" in err
+    # The refusal names the one `project` value that would have gone through, so a user can tell
+    # "this path is gated" from "this path is wrong".
+    assert (
+        "  A 'project' naming the folder this file is in (project = \".\") needs no trust. "
+        "This one names somewhere else.\n"
+    ) in err
+
+
+# --- ...except a `project` that names the folder the config file is in ----------------------
+#
+# That folder is the working directory: the one the user chose to run gdmutant in, holding a file
+# whose author supplied everything around it. Pointing gdmutant there reaches nothing new, so it
+# needs no --trust-config. Every other directory still does. "Same folder" is the operating
+# system's answer (same device, same file id), so every spelling of it counts and nothing else
+# does. These call the check directly with an explicit `cwd`, because chdir is banned in this
+# suite (see `_payload_config`).
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform or account cannot create symlinks")
+
+
+@pytest.mark.parametrize(
+    "spelling", [".", "./", ".//", "./.", "sub/..", "sub/../", "<abs>", "<abs>/"]
+)
+def test_every_spelling_of_the_config_folder_needs_no_trust(tmp_path: Path, spelling: str) -> None:
+    (tmp_path / "sub").mkdir()
+    value = spelling.replace("<abs>/", str(tmp_path) + os.sep).replace("<abs>", str(tmp_path))
+
+    # Production passes the config folder as `Path(".")` (the file's path is relative); a test
+    # pointing `_CONFIG_FILENAME` at an absolute file passes the absolute folder. Both must agree.
+    assert cli._project_is_the_config_folder(value, Path(), tmp_path)
+    assert cli._project_is_the_config_folder(value, tmp_path, tmp_path)
+
+
+def test_a_symlink_to_the_config_folder_needs_no_trust(tmp_path: Path) -> None:
+    _symlink_or_skip(tmp_path / "here", tmp_path)
+
+    assert cli._project_is_the_config_folder("here", Path(), tmp_path)
+
+
+def test_a_different_letter_case_of_the_config_folder_needs_no_trust(tmp_path: Path) -> None:
+    # macOS and Windows disks ignore letter case by default, so `/srv/Game` and `/srv/game` are
+    # one folder there, and a string comparison would wrongly gate it.
+    swapped = str(tmp_path).swapcase()
+    if not Path(swapped).exists():
+        pytest.skip("this filesystem is case-sensitive, so the swapped path is another folder")
+
+    assert cli._project_is_the_config_folder(swapped, Path(), tmp_path)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "..",  # the parent: the folder above the checkout, never chosen
+        "../sibling",  # a neighbouring checkout
+        "<sibling>",  # the same neighbour, spelled absolute
+        "sub",  # even a folder inside the checkout is a narrower, different project
+        "player.gd",  # a file, not the folder
+        "missing",  # nothing there at all
+        "~",  # not expanded: a literal `~` folder, which does not exist
+        "bad\0path",  # a NUL byte cannot name any path
+        "",  # the run reads an empty project as unset, so it does not name this folder either
+    ],
+)
+def test_any_other_directory_still_needs_trust(tmp_path: Path, value: str) -> None:
+    here = tmp_path / "checkout"
+    (here / "sub").mkdir(parents=True)
+    (here / "player.gd").write_text("", encoding="utf-8")
+    (tmp_path / "sibling").mkdir()
+    value = value.replace("<sibling>", str(tmp_path / "sibling"))
+
+    assert not cli._project_is_the_config_folder(value, Path(), here)
+
+
+def test_a_symlink_pointing_out_of_the_config_folder_still_needs_trust(tmp_path: Path) -> None:
+    # The link sits inside the folder, so its own path looks local. What it resolves to is not.
+    here = tmp_path / "checkout"
+    here.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    _symlink_or_skip(here / "out", tmp_path / "elsewhere")
+
+    assert not cli._project_is_the_config_folder("out", Path(), here)
+
+
+def test_the_folder_compared_against_is_the_config_files_own(tmp_path: Path) -> None:
+    # `.` means the working directory. When the file sits somewhere else, `.` is not its folder.
+    (tmp_path / "sub").mkdir()
+
+    assert not cli._project_is_the_config_folder(".", Path("sub"), tmp_path)
+    assert cli._project_is_the_config_folder("sub", Path("sub"), tmp_path)
+
+
+def test_a_filesystem_with_no_file_ids_never_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Some Windows network and FAT volumes report a file id of 0 for everything, so every folder
+    # on them would look like the same folder. That must fail closed, not open.
+    def fake_stat(ino: int) -> os.stat_result:
+        return os.stat_result((0o40755, ino, 7, 1, 0, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(cli.os, "stat", lambda path: fake_stat(0))
+    assert not cli._project_is_the_config_folder(".", Path(), tmp_path)
+
+    # The same stand-in with a real id does match, so the 0 is what made the difference.
+    monkeypatch.setattr(cli.os, "stat", lambda path: fake_stat(42))
+    assert cli._project_is_the_config_folder(".", Path(), tmp_path)
+
+
+def _record_run(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    def record(source: str, project: str, runner: object, **kw: object) -> int:
+        captured["project"] = project
+        return 0
+
+    monkeypatch.setattr(cli, "run_mutation", record)
+    return captured
+
+
+def test_a_config_project_naming_its_own_folder_runs_without_the_trust_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The case that prompted this: a repository whose `.gdmutant.toml` says the project is the
+    # folder the file is in. (Spelled absolute because this suite cannot chdir into tmp_path;
+    # the `.` spelling is pinned against the check itself above.)
+    source = _payload_config(tmp_path, monkeypatch, f"runner = 'gut'\nproject = '{tmp_path}'\n")
+    captured = _record_run(monkeypatch)
+
+    assert cli.main(["run", source]) == 0
+
+    assert captured["project"] == str(tmp_path)  # the config's value was used, not dropped
+
+
+def test_dot_means_the_working_directory_not_wherever_the_file_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `.` is resolved where the run will actually use it, against the working directory. Here the
+    # file sits in tmp_path but the process stands somewhere else, so `.` is NOT the file's folder
+    # and the gate must still fire. In real use the two are always the same directory.
+    source = _payload_config(tmp_path, monkeypatch, "runner = 'gut'\nproject = '.'\n")
+    launched = _record_launches(monkeypatch)
+
+    assert cli.main(["run", source]) == 2
+
+    assert launched == []
     assert "sets 'project'" in capsys.readouterr().err
+
+
+def test_a_trust_free_project_does_not_unlock_command_or_godot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The exemption is for `project` alone. A file that also names a program is refused exactly
+    # as before, and the refusal names only the key that still needs trust.
+    source = _payload_config(
+        tmp_path,
+        monkeypatch,
+        f"runner = 'command'\ncommand = 'touch pwned'\ngodot = './payload'\n"
+        f"project = '{tmp_path}'\n",
+    )
+    launched = _record_launches(monkeypatch)
+
+    rc = cli.main(["run", source])
+
+    assert launched == []
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "sets 'command' and 'godot'," in err
+    # The project note is only for a refused `project`: here the line before the advice is the
+    # usual one, with nothing in between.
+    assert "needs no trust" not in err
+    assert "yourself.\n  If this project is yours" in err
+
+
+def test_the_init_scaffold_says_which_project_needs_no_trust() -> None:
+    # `init` writes `# project = "."` under the trust-required heading, so the comment has to say
+    # that this one value is the exception, or a user reads it as needing the flag.
+    text = cli._scaffold_config_text(None)
+
+    assert (
+        "# godot), and .gdmutant.toml may not be a file you wrote yourself. The one exception is\n"
+        "# a project naming this file's own folder, which needs no trust:\n"
+        '# project = "."\n'
+    ) in text
 
 
 def test_the_refusal_names_every_program_key_the_file_set(
@@ -3626,7 +4521,7 @@ def test_a_git_failure_on_a_symlink_names_the_file_git_was_asked_about(tmp_path:
 
     assert backup.backed_up is None
     assert "not a git repository" in backup.reason
-    assert os.path.realpath(str(target)) in backup.reason
+    assert Path(os.path.realpath(str(target))).as_posix() in backup.reason
 
 
 def test_an_ignored_symlink_target_is_named_in_the_message(tmp_path: Path) -> None:
@@ -3652,7 +4547,7 @@ def test_an_ignored_symlink_target_is_named_in_the_message(tmp_path: Path) -> No
 
     assert backup.backed_up is False
     assert "is ignored by git" in backup.reason
-    assert os.path.realpath(str(other / "generated.gd")) in backup.reason
+    assert Path(os.path.realpath(str(other / "generated.gd"))).as_posix() in backup.reason
 
 
 def test_a_dirty_symlink_target_is_named_in_the_message(tmp_path: Path) -> None:
@@ -3674,7 +4569,7 @@ def test_a_dirty_symlink_target_is_named_in_the_message(tmp_path: Path) -> None:
 
     assert backup.backed_up is False
     assert "has uncommitted changes" in backup.reason
-    assert os.path.realpath(str(other / "f.gd")) in backup.reason
+    assert Path(os.path.realpath(str(other / "f.gd"))).as_posix() in backup.reason
 
 
 def test_an_ordinary_file_is_named_once_and_only_once() -> None:
@@ -3690,17 +4585,20 @@ def test_an_ordinary_file_is_named_once_and_only_once() -> None:
     # `engine/loop.py`. A hosted Windows runner's checkout and pytest's `tmp_path` routinely land on
     # different drives (checkout on `D:`, `%TEMP%` on `C:`); a local dev machine usually has both on
     # `C:`, which is why this only ever broke in CI. `tmp_path` is deliberately not used here:
-    # `tempfile.TemporaryDirectory(dir=".")` creates the scratch directory *inside the repo checkout
-    # itself*, same drive as the cwd by construction, without ever changing the process's actual
+    # `cwd_scratch_dir` creates the scratch directory *under the working directory*, same drive as
+    # the cwd by construction, without ever changing the process's actual
     # working directory -- chdir is banned repo-wide (see
     # test_mutation_baseline_inputs.py::test_no_test_moves_the_process_to_another_directory) because
     # mutmut resolves `source_paths=['gdmutant']` against the cwd and a stray chdir aborts its
     # baseline collection.
-    with tempfile.TemporaryDirectory(dir=".") as scratch:
-        path = _gd(Path(scratch))
+    with cwd_scratch_dir() as scratch:
+        path = _gd(scratch)
 
-        assert cli._judged_path(str(path)) == str(path)
-        assert cli._judged_path(os.path.relpath(str(path))) == os.path.relpath(str(path))
+        # Named as given, relative stays relative, only the separators POSIX-normalized.
+        assert cli._judged_path(str(path)) == Path(path).as_posix()
+        relative = os.path.relpath(str(path))
+        assert cli._judged_path(relative) == Path(relative).as_posix()
+        assert not Path(cli._judged_path(relative)).is_absolute()
 
 
 def test_a_path_typed_in_a_different_case_is_not_read_as_a_different_file(tmp_path: Path) -> None:
@@ -3711,7 +4609,8 @@ def test_a_path_typed_in_a_different_case_is_not_read_as_a_different_file(tmp_pa
     path = _gd(tmp_path)
     retyped = str(path).swapcase() if os.path.normcase("A") == os.path.normcase("a") else str(path)
 
-    assert cli._judged_path(retyped) == retyped
+    # Case stays exactly as typed. Only the separators are normalized.
+    assert cli._judged_path(retyped) == Path(retyped).as_posix()
 
 
 # --- The advice has to be something the user can actually do ----------------------------------
@@ -3819,3 +4718,294 @@ def test_example_refuses_to_overwrite_an_existing_file(
     assert "already exists" in capsys.readouterr().err
     # Untouched -- a silent overwrite is exactly the failure this guard exists to prevent.
     assert target.read_text(encoding="utf-8") == "something the caller already had\n"
+
+
+# --- `gdmutant init`: scaffold a starter .gdmutant.toml, so nobody hand-writes the first one ------
+
+
+def test_detect_runner_prefers_gdunit4_when_both_addons_present(tmp_path: Path) -> None:
+    (tmp_path / _GDUNIT_ADDON_REL).mkdir(parents=True)
+    (tmp_path / _GUT_ADDON_REL).mkdir(parents=True)
+    assert _detect_runner(tmp_path) == "gdunit4"
+
+
+def test_detect_runner_finds_gut_when_only_gut_is_installed(tmp_path: Path) -> None:
+    (tmp_path / _GUT_ADDON_REL).mkdir(parents=True)
+    assert _detect_runner(tmp_path) == "gut"
+
+
+def test_detect_runner_returns_none_with_no_addon_installed(tmp_path: Path) -> None:
+    assert _detect_runner(tmp_path) is None
+
+
+def test_write_init_config_creates_a_file_of_only_valid_keys(tmp_path: Path) -> None:
+    import tomllib
+
+    rc = _write_init_config(tmp_path)
+
+    assert rc == 0
+    cfg = tmp_path / _CONFIG_FILENAME
+    assert cfg.is_file()
+    keys = set(tomllib.loads(cfg.read_text(encoding="utf-8")))
+    assert keys, "the scaffold must not be empty"
+    assert keys <= set(_CONFIG_KEY_TO_DEST), f"unknown keys the loader would reject: {keys}"
+
+
+def test_write_init_config_detects_and_sets_the_runner(tmp_path: Path) -> None:
+    import tomllib
+
+    (tmp_path / _GDUNIT_ADDON_REL).mkdir(parents=True)
+
+    assert _write_init_config(tmp_path) == 0
+
+    cfg = tmp_path / _CONFIG_FILENAME
+    parsed = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    assert parsed["runner"] == "gdunit4"
+
+
+def test_write_init_config_leaves_runner_unset_when_undetected(tmp_path: Path) -> None:
+    import tomllib
+
+    assert _write_init_config(tmp_path) == 0
+
+    cfg = tmp_path / _CONFIG_FILENAME
+    parsed = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    assert "runner" not in parsed  # nothing to guess from -- left commented, not invented
+
+
+def test_the_init_scaffold_names_every_config_key() -> None:
+    text = cli._scaffold_config_text(None)
+    missing = [key for key in _CONFIG_KEY_TO_DEST if f"\n# {key} = " not in text]
+    assert missing == ["tests"]  # set outright, not commented
+
+
+def test_write_init_config_scaffold_is_readable_by_load_config(tmp_path: Path) -> None:
+    # The file init writes must be exactly what the loader accepts -- not just parseable TOML, but
+    # a config _load_config validates cleanly, with nothing trust-required set (init never guesses
+    # project/command/godot).
+    (tmp_path / _GUT_ADDON_REL).mkdir(parents=True)
+    assert _write_init_config(tmp_path) == 0
+
+    settings = _load_config(tmp_path / _CONFIG_FILENAME)
+    assert settings is not None
+    assert settings == {"runner": "gut", "tests": "res://test"}
+
+
+def test_write_init_config_refuses_to_overwrite_an_existing_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / _CONFIG_FILENAME
+    cfg.write_text("runner = 'command'\n", encoding="utf-8")
+
+    rc = _write_init_config(tmp_path)
+
+    assert rc == 2
+    assert "already exists" in capsys.readouterr().err
+    assert cfg.read_text(encoding="utf-8") == "runner = 'command'\n"  # untouched
+
+
+def test_write_init_config_force_overwrites_an_existing_file(tmp_path: Path) -> None:
+    cfg = tmp_path / _CONFIG_FILENAME
+    cfg.write_text("runner = 'command'\n", encoding="utf-8")
+
+    rc = _write_init_config(tmp_path, force=True)
+
+    assert rc == 0
+    assert "runner = 'command'" not in cfg.read_text(encoding="utf-8")
+
+
+def test_write_init_config_unwritable_destination_returns_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    not_a_dir = tmp_path / "not_a_dir"
+    not_a_dir.write_text("x", encoding="utf-8")
+
+    rc = _write_init_config(not_a_dir)
+
+    assert rc == 2
+    assert "cannot write" in capsys.readouterr().err
+
+
+def test_main_init_dispatches_to_write_init_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No addons/ next to the repo checkout's cwd, so this exercises the undetected-runner path too.
+    cfg = tmp_path / _CONFIG_FILENAME
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+
+    assert main(["init"]) == 0
+
+    assert cfg.is_file()
+    assert "Wrote" in capsys.readouterr().out
+
+
+def test_main_init_a_second_time_refuses_without_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / _CONFIG_FILENAME
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+
+    assert main(["init"]) == 0
+    before = cfg.read_bytes()
+    assert main(["init"]) == 2
+    assert cfg.read_bytes() == before
+
+
+def test_main_init_force_overwrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / _CONFIG_FILENAME
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+
+    assert main(["init"]) == 0
+    assert main(["init", "--force"]) == 0
+
+
+def test_main_init_force_recovers_from_a_malformed_existing_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The main reason to reach for `init --force` in the first place: the existing config is broken
+    # enough that you want to regenerate it. `main()` used to call `_load_config()` unconditionally
+    # before dispatch, so a `.gdmutant.toml` that fails to parse returned 2 right there -- before
+    # `init`'s own dispatch, `--force` included, was ever reached.
+    cfg = tmp_path / _CONFIG_FILENAME
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+    cfg.write_text("this is not valid toml [[[", encoding="utf-8")
+
+    assert main(["init", "--force"]) == 0
+    assert "this is not valid toml" not in cfg.read_text(encoding="utf-8")
+
+
+def test_main_run_subcommand_is_unaffected_by_the_init_subparser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Adding the `init` subparser must leave `run`'s own behaviour and defaults untouched.
+    path = _gd(tmp_path)
+    cfg = tmp_path / "no-such-config.toml"  # absent -- _load_config returns {} either way
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+    runner = RecordingRunner()
+    monkeypatch.setattr(cli, "GdUnit4Runner", lambda **kwargs: runner)
+
+    assert main(["run", str(path), "--runner", "gdunit4"]) == 0
+
+
+def _runner_kwargs(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    seen: list[dict[str, object]] = []
+
+    def build(**kwargs: object) -> RecordingRunner:
+        seen.append(kwargs)
+        return RecordingRunner()
+
+    monkeypatch.setattr(cli, "GdUnit4Runner", build)
+    return seen
+
+
+def test_exclude_tests_combines_config_and_flags_for_gdunit4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _gd(tmp_path)
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_text('exclude-tests = ["slow_test"]\n', encoding="utf-8")
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+    seen = _runner_kwargs(monkeypatch)
+    args = ["run", str(path), "--project", str(tmp_path), "--runner", "gdunit4"]
+    assert main([*args, "--exclude-tests", "flaky_test"]) == 0
+    assert seen[0]["exclude_tests"] == ("slow_test", "flaky_test")
+
+
+@pytest.mark.parametrize("runner", ["gut", "command"])
+def test_exclude_tests_is_refused_for_any_runner_but_gdunit4(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], runner: str
+) -> None:
+    path = _gd(tmp_path)
+    args = ["run", str(path), "--project", str(tmp_path), "--runner", runner, "--command", "x"]
+    assert main([*args, "--exclude-tests", "slow_test"]) == 2
+    assert f"--exclude-tests needs --runner gdunit4 (got {runner})" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("entry", ["", "  ", "-a", " -a", "slow_test "])
+def test_exclude_tests_refuses_an_entry_gdunit4_would_misread(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], entry: str
+) -> None:
+    path = _gd(tmp_path)
+    args = ["run", str(path), "--project", str(tmp_path), "--runner", "gdunit4"]
+    assert main([*args, f"--exclude-tests={entry}"]) == 2
+    assert "is empty, has surrounding spaces, or starts with '-'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ['"slow_test"', "[1]"])
+def test_load_config_rejects_non_list_exclude_tests(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_text(f"exclude-tests = {value}\n", encoding="utf-8")
+    assert cli._load_config(cfg) is None
+    assert "'exclude-tests' must be a list of strings" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("runner", ["gdunit4", "command"])
+def test_a_bad_config_exclude_tests_entry_is_blamed_on_the_config_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runner: str,
+) -> None:
+    path = _gd(tmp_path)
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_text('exclude-tests = ["ok_test", "-a"]\n', encoding="utf-8")
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+    args = ["run", str(path), "--project", str(tmp_path), "--runner", runner, "--command", "x"]
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert f"error: {cfg}: 'exclude-tests' entry '-a' is empty" in err
+    assert "--exclude-tests" not in err
+
+
+def test_dry_run_names_exclude_tests_as_ignored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _gd(tmp_path)
+    assert main(["run", str(path), "--dry-run", "--exclude-tests", "slow_test"]) == 0
+    assert "--exclude-tests" in capsys.readouterr().err
+
+
+def test_a_config_exclude_tests_is_ignored_with_another_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A config list can't be cleared from the command line, so it must not block other runners.
+    # The runner is an all-pass stand-in, as in the tests above: a real command would take this
+    # test into the command runner and its process handling, which it does not check.
+    path = _gd(tmp_path)
+    cfg = tmp_path / ".gdmutant.toml"
+    cfg.write_text('exclude-tests = ["slow_test"]\n', encoding="utf-8")
+    monkeypatch.setattr(cli, "_CONFIG_FILENAME", str(cfg))
+    monkeypatch.setattr(cli, "CommandRunner", lambda **kwargs: RecordingRunner())
+    args = ["run", str(path), "--project", str(tmp_path), "--runner", "command", "--command", "x"]
+    assert main(args) == 0
+    assert "note: ignoring exclude-tests from" in capsys.readouterr().err
+
+
+def test_an_exclusion_that_matches_no_test_file_is_warned_about(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _gd(tmp_path)
+    suites = tmp_path / "test" / "full"
+    suites.mkdir(parents=True)
+    (suites / "slow_test.gd").write_text("extends GdUnitTestSuite\n", encoding="utf-8")
+    seen = _runner_kwargs(monkeypatch)
+    entries = [
+        "slow_test",  # the file's name
+        "res://test/full/",  # part of its path
+        "slow_test:test_slow",  # one test in it
+        "full_gam_test",  # names no suite file, so it warns
+        "other_test:test_slow",  # a test in a suite that isn't there
+    ]
+    args = ["run", str(path), "--project", str(tmp_path), "--runner", "gdunit4"]
+    assert main([*args, *(f"--exclude-tests={e}" for e in entries)]) == 0
+    assert seen[0]["exclude_tests"] == tuple(entries)
+    warned = [line for line in capsys.readouterr().err.splitlines() if "matches no test" in line]
+    assert warned == [
+        f"warning: --exclude-tests entry {e!r} matches no test file under res://test, so it "
+        "leaves nothing out"
+        for e in ("full_gam_test", "other_test:test_slow")
+    ]

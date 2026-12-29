@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from gdmutant.engine.explain import DOC_BASE_URL
 from gdmutant.engine.htmlreport import (
     _FRANK_SILLY_SVG,
@@ -216,6 +218,40 @@ def test_the_narrative_comes_from_the_first_angle_that_has_one() -> None:
                     description="the gap",
                     statusReason="the risk\n\nthe start",
                 ),
+            ],
+        )
+    )
+    (finding,) = view.files[0].findings
+    assert (finding.gap, finding.risk, finding.start) == ("the gap", "the risk", "the start")
+
+
+@pytest.mark.parametrize("status", ["RuntimeError", "Ignored", "CompileError"])
+def test_a_reason_that_is_not_a_narrative_is_not_shown_as_one(status: str) -> None:
+    view = report_view(
+        _report(
+            "return 0\n",
+            [_mutant(1, 8, 9, "numeric", "1", status, statusReason="GdUnit4 wrote no report\n\nx")],
+        )
+    )
+    (finding,) = view.files[0].findings
+    assert (finding.gap, finding.risk, finding.start) == ("", "", "")
+
+
+def test_a_no_coverage_mutant_carries_its_narrative() -> None:
+    view = report_view(
+        _report(
+            "return 0\n",
+            [
+                _mutant(
+                    1,
+                    8,
+                    9,
+                    "numeric",
+                    "1",
+                    "NoCoverage",
+                    description="the gap",
+                    statusReason="the risk\n\nthe start",
+                )
             ],
         )
     )
@@ -475,6 +511,16 @@ def test_the_enclosing_function_is_named() -> None:
     assert view.files[0].findings[0].func == "ties_favor_earlier"
 
 
+def test_a_line_outside_every_function_names_none() -> None:
+    view = report_view(
+        _report(
+            "func a():\n\tpass\nclass Inner:\n\tvar speed = 3\n",
+            [_mutant(4, 14, 15, "numeric", "4", "Survived")],
+        )
+    )
+    assert view.files[0].findings[0].func == ""
+
+
 def test_a_mutant_off_the_end_of_the_source_does_not_crash_the_view() -> None:
     view = report_view(_report("return 0\n", [_mutant(99, 1, 2, "numeric", "1", "Survived")]))
     assert view.files[0].findings[0].line == 99
@@ -512,6 +558,11 @@ def _page() -> str:
             ],
         )
     )
+
+
+def test_the_style_sheet_starts_with_the_box_sizing_rule() -> None:
+    # Anything before it becomes part of its selector, and then the rule matches nothing.
+    assert "<style>\n*{box-sizing:border-box}\n" in _page()
 
 
 def test_the_page_fetches_nothing_it_needs_to_render() -> None:
@@ -716,3 +767,13 @@ def test_a_survivor_off_an_assert_keeps_its_operator_reference() -> None:
 def test_an_empty_report_still_renders_a_page() -> None:
     page = render_html({"schemaVersion": "2", "files": {}})
     assert "<html" in page and "no mutants could be scored" in page
+
+
+def test_a_timeout_stopped_for_its_memory_does_not_say_the_suite_timed_out() -> None:
+    stopped = _mutant(1, 8, 9, "numeric", "1", "Timeout", statusReason="Stopped at 3.0 GiB.")
+    hung = _mutant(1, 8, 9, "numeric", "-1", "Timeout")
+    errored = _mutant(1, 8, 9, "numeric", "2", "RuntimeError", statusReason="crashed")
+    page = json.dumps(report_view(_report("return 0\n", [stopped, hung, errored])), default=vars)
+    assert page.count('"stopped for using too much memory, which counts as caught"') == 1
+    assert page.count("the suite timed out, which counts as caught") == 1
+    assert page.count("the run errored") == 1

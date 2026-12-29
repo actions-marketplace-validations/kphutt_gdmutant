@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from typing import Any
 
 DEFAULT_REPO = "kphutt/gdmutant"
 
@@ -81,7 +82,55 @@ def _workflows_dir(workflows: pathlib.Path | None) -> pathlib.Path:
 # `selftest-godot` and `selftest-gut` can report on every pull request again, so they're back here
 # too. `zizmor.yml` was the one cloud check left gating a merge while `ci.yml` was
 # `workflow_dispatch`-only; it stays required alongside the restored four, not in place of them.
-REQUIRED_JOBS = ("zizmor", "verify", "secret-scan", "selftest-godot", "selftest-gut")
+# `license-check` was added after them: it runs unconditionally on every pull request, and a
+# failing licence scan should stop a merge, not only a release (publish.yml already gated that).
+REQUIRED_JOBS = (
+    "zizmor",
+    "verify",
+    "secret-scan",
+    "license-check",
+    "selftest-godot",
+    "selftest-gut",
+)
+
+# Status checks posted by a GitHub App rather than a workflow job. An App calls the Checks API
+# directly, so its context string appears in no `.github/workflows/*.yml` file, and
+# `required_contexts()` (which derives everything above from those files) has no way to see it.
+# Listed here explicitly, by the exact context string GitHub reports, so an App-based check can
+# still be made required and this stays config-as-code rather than a one-time console click.
+#
+# Unlike REQUIRED_JOBS, nothing here is verified against the repo: there is no file to check an
+# App's behavior against, so this list is a trusted assertion, not a derivation. Requiring a
+# context that turns out not to fire on every pull request blocks every PR forever, same as an
+# unproducible workflow-derived context (`producible_contexts()`'s job) — before adding a new
+# entry, confirm it actually posted on a recent PR, e.g. `gh pr checks <number>`.
+#
+# Socket Security is installed as a GitHub App and posts two checks on every pull request: a
+# supply-chain project report and a pull-request alert summary. Neither was a required check
+# before this was added, so a PR carrying a Socket alert (install scripts, obfuscation,
+# typosquats, behavioral signals — none of which `pip-audit`'s known-CVE scan in `verify` covers)
+# merged clean.
+REQUIRED_APP_CHECKS = (
+    "Socket Security: Project Report",
+    "Socket Security: Pull Request Alerts",
+)
+
+# Deployment branch policies for the two publish environments: which refs may reach an index at
+# all. Config-as-code here rather than a one-time manual seed, because this script's other checks
+# read branch protection ONLY — an environment whose policy silently reverts to "every ref
+# allowed" was invisible to every one of them. That is not hypothetical: on 2026-09-07 `testpypi`
+# was found with no policy at all (`deployment_branch_policy: null`) while BOTH `publish.yml`'s
+# header and `docs/releasing.md` described the policy as a live control, so the tree asserted a
+# gate that did not exist and nothing here could contradict it — this repo's recurring bug one,
+# one layer up. A policy listed here is required to exist; extra policies are reported, not
+# deleted, so a deliberate manual addition is never silently reverted.
+#
+# `pypi` is the real index: only a version tag may reach it. `testpypi` is the rehearsal index,
+# and a dispatch builds an untagged commit on purpose, so `main` is allowed alongside the tags.
+REQUIRED_ENVIRONMENTS: dict[str, tuple[tuple[str, str], ...]] = {
+    "pypi": (("v*", "tag"),),
+    "testpypi": (("main", "branch"), ("v*", "tag")),
+}
 
 
 def _ok(msg: str) -> None:
@@ -97,13 +146,23 @@ def _log(msg: str) -> None:
 
 
 def _gh(args: list[str], *, stdin: str | None = None) -> tuple[bool, str]:
-    """Run ``gh <args>``; return (succeeded, combined output).
+    """Run ``gh <args>``; return (succeeded, the answer or the reason it failed).
 
     Never raises: a failed setting is reported (a warn), not fatal — matching the old script's
     ``set -uo pipefail`` (no ``-e``), which applied each setting independently.
     """
-    result = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True)
-    return result.returncode == 0, (result.stdout or result.stderr).strip()
+    result = subprocess.run(
+        ["gh", *args], input=stdin, capture_output=True, encoding="utf-8", errors="replace"
+    )
+    if result.returncode == 0:
+        return True, (result.stdout or result.stderr).strip()
+    # On a failure `gh` puts the response body on stdout and its own one-line reason on stderr.
+    return False, (result.stderr or result.stdout).strip()
+
+
+def _first_line(out: str) -> str:
+    """The part of a failed answer worth printing: its first line, cut to fit."""
+    return (out.splitlines() or ["gh printed nothing"])[0][:140]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -402,6 +461,10 @@ def producible_contexts(workflows: pathlib.Path | None = None) -> set[str]:
     This is the universe a required check may be drawn from. A job whose name cannot be predicted
     (a templated `name:`) is left out rather than guessed: it cannot vouch for a required context,
     and leaving it out can only cause a refusal to write, never a bad write.
+
+    Workflow-derived only — deliberately excludes `REQUIRED_APP_CHECKS`, which no workflow file can
+    vouch for. Callers that need to validate the full required set (workflow jobs + App checks) use
+    `all_producible_contexts()` instead.
     """
     contexts: set[str] = set()
     for definitions in all_jobs(workflows).values():
@@ -413,6 +476,28 @@ def producible_contexts(workflows: pathlib.Path | None = None) -> set[str]:
             except ValueError:
                 continue
     return contexts
+
+
+def all_required_contexts(workflows: pathlib.Path | None = None) -> list[str]:
+    """Every context branch protection should require: workflow-derived jobs plus App checks.
+
+    `required_contexts()` alone stays workflow-only and raises on a stale `REQUIRED_JOBS` entry;
+    `REQUIRED_APP_CHECKS` is appended here, after that validation, so the two "how do we know this
+    reports" stories — derived-and-checked vs. trusted literal — stay visibly separate in the code
+    that produces each half, even though both end up in the one list GitHub is told to require.
+    """
+    return required_contexts(workflows) + list(REQUIRED_APP_CHECKS)
+
+
+def all_producible_contexts(workflows: pathlib.Path | None = None) -> set[str]:
+    """`producible_contexts()` plus the trusted `REQUIRED_APP_CHECKS` literals.
+
+    This is the set the "would this required context ever report" ratchet checks against once
+    `REQUIRED_APP_CHECKS` is folded into the required list — otherwise every App check would look
+    unproducible forever (no workflow file can vouch for it) and permanently block the write meant
+    to require it.
+    """
+    return producible_contexts(workflows) | set(REQUIRED_APP_CHECKS)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -433,11 +518,12 @@ class LiveRequiredChecks:
     readable: bool
     configured: bool
     contexts: tuple[str, ...] = ()
+    error: str = ""
 
     def describe(self) -> str:
         # ASCII only: this string is printed, and a Windows console in cp1252 mangles anything else.
         if not self.readable:
-            return "UNREADABLE: the protection endpoint did not answer"
+            return f"UNREADABLE: {self.error}"
         if not self.configured:
             return "ABSENT: protection carries no `required_status_checks` at all"
         if not self.contexts:
@@ -449,7 +535,7 @@ class LiveRequiredChecks:
         return self.readable and not self.contexts
 
 
-def required_checks_of(protection: dict) -> LiveRequiredChecks:
+def required_checks_of(protection: dict[str, Any]) -> LiveRequiredChecks:
     """Read the required-check state out of an already-fetched protection payload."""
     block = protection.get("required_status_checks")
     if not isinstance(block, dict):
@@ -459,21 +545,260 @@ def required_checks_of(protection: dict) -> LiveRequiredChecks:
     )
 
 
+#: What GitHub says, with a 404, about a branch that has no protection. A 404 alone also means a
+#: wrong name or a token that may not look, so only these words count as an answer.
+_NOT_PROTECTED = "Branch not protected"
+
+
+def _checks_in(succeeded: bool, out: str) -> LiveRequiredChecks:
+    """The required-check state in one answer from the protection endpoint."""
+    if succeeded:
+        return required_checks_of(json.loads(out))
+    if _NOT_PROTECTED in out:
+        return LiveRequiredChecks(readable=True, configured=False)
+    return LiveRequiredChecks(readable=False, configured=False, error=_first_line(out))
+
+
 def live_required_checks(repo: str) -> LiveRequiredChecks:
     """The required-check state of `main` today, fetched read-only."""
-    succeeded, out = _gh(["api", f"repos/{repo}/branches/main/protection"])
+    return _checks_in(*_gh(["api", f"repos/{repo}/branches/main/protection"]))
+
+
+@dataclass(frozen=True)
+class LiveEnvironmentPolicy:
+    """One environment's deployment branch policy today — as states, not just a list.
+
+    Mirrors `LiveRequiredChecks`, and for the same reason: "this environment allows every ref"
+    and "this environment allows exactly these refs" are opposite facts, and collapsing both to an
+    empty set is precisely how a report reads as fine while nothing is gating anything. `absent`
+    is the dangerous one (`deployment_branch_policy: null` — every ref may deploy); `readable`
+    keeps "we could not ask" apart from both.
+    """
+
+    readable: bool
+    absent: bool
+    policies: frozenset[tuple[str, str]] = frozenset()
+    error: str = ""
+
+    def describe(self) -> str:
+        # ASCII only: printed, and a Windows console in cp1252 mangles anything else.
+        if not self.readable:
+            return f"UNREADABLE: {self.error}"
+        if self.absent:
+            return "ABSENT: no policy at all, so EVERY ref may deploy to this environment"
+        if not self.policies:
+            return "EMPTY: custom policies are on but no ref pattern is allowed"
+        return ", ".join(sorted(f"{name} ({kind})" for name, kind in self.policies))
+
+    def missing(self, required: tuple[tuple[str, str], ...]) -> set[tuple[str, str]]:
+        """Required ref patterns this environment does not currently allow."""
+        return set(required) - set(self.policies)
+
+
+def live_environment_policy(repo: str, name: str) -> LiveEnvironmentPolicy:
+    """One environment's deployment branch policy today, fetched read-only."""
+    succeeded, out = _gh(["api", f"repos/{repo}/environments/{name}"])
     if not succeeded:
-        return LiveRequiredChecks(readable=False, configured=False)
-    return required_checks_of(json.loads(out))
+        return LiveEnvironmentPolicy(readable=False, absent=False, error=_first_line(out))
+    if json.loads(out).get("deployment_branch_policy") is None:
+        return LiveEnvironmentPolicy(readable=True, absent=True)
+    succeeded, out = _gh(["api", f"repos/{repo}/environments/{name}/deployment-branch-policies"])
+    if not succeeded:
+        return LiveEnvironmentPolicy(readable=False, absent=False, error=_first_line(out))
+    listed = json.loads(out).get("branch_policies") or []
+    return LiveEnvironmentPolicy(
+        readable=True,
+        absent=False,
+        policies=frozenset((p["name"], p.get("type", "branch")) for p in listed),
+    )
+
+
+def immutable_releases_enabled(repo: str) -> bool | None:
+    """Whether the repo's releases are immutable: True, False, or None when the API cannot say.
+
+    The docs pin the action by release tag (`kphutt/gdmutant@vX.Y.Z`), which is only as safe as
+    the tag and its release are fixed. The tag ruleset keeps the tag in place; this setting keeps
+    the published release from being edited or its assets swapped. A failed or unparseable read is
+    None, never False, so "could not ask" is not reported as a confirmed answer either way."""
+    succeeded, out = _gh(["api", f"repos/{repo}/immutable-releases"])
+    if not succeeded:
+        return None
+    try:
+        enabled = json.loads(out).get("enabled")
+    except (ValueError, AttributeError):
+        return None
+    return enabled if isinstance(enabled, bool) else None
+
+
+@dataclass(frozen=True)
+class WatchedSetting:
+    """One repo setting that `--check` watches but this script never writes.
+
+    `live` is None when the read failed or the field was missing or the wrong type: "could not
+    ask" is its own state, never a value, so it can neither match the wanted value nor be
+    mistaken for one. Both a mismatch and an unreadable answer count as drift."""
+
+    label: str
+    wanted: str
+    live: str | None
+
+    @property
+    def drifted(self) -> bool:
+        return self.live != self.wanted
+
+
+# Today's values (read from the API 2026-12-06), watched rather than applied. The tag ruleset is
+# what keeps the tags the docs pin by (`kphutt/gdmutant@vX.Y.Z`) from being deleted or moved.
+WANTED_TAG_RULESET = "active; rules=deletion+non_fast_forward; include=~ALL; exclude=; bypass=0"
+WANTED_PRIVATE_REPORTING = "on"
+WANTED_ADMIN_BYPASS = ", ".join(f"{name}=on" for name in sorted(REQUIRED_ENVIRONMENTS))
+WANTED_SHA_PINNING = "on"
+WANTED_NON_PROVIDER_PATTERNS = "disabled"
+WANTED_VALIDITY_CHECKS = "disabled"
+
+
+def _get_json(repo: str, path: str) -> object | None:
+    """GET `repos/<repo>/<path>` and parse it; None when the call fails or is not JSON."""
+    succeeded, out = _gh(["api", f"repos/{repo}/{path}"])
+    if not succeeded:
+        return None
+    try:
+        parsed: object = json.loads(out)
+    except ValueError:
+        return None
+    return parsed
+
+
+def _on_off(value: object) -> str | None:
+    return {True: "on", False: "off"}.get(value) if isinstance(value, bool) else None
+
+
+def _str_list(value: object) -> list[str] | None:
+    """`value` as a list of strings, or None when it is not one. Nothing is dropped or defaulted."""
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    return None
+
+
+def tag_ruleset_state(repo: str) -> str | None:
+    """A one-line fingerprint of every tag ruleset, or "none"; None when it cannot be read.
+
+    Every field the fingerprint uses must be present and the right type. A malformed entry makes
+    the whole read None: skipping or defaulting it would pass on an answer only half read."""
+    listed = _get_json(repo, "rulesets")
+    if not isinstance(listed, list):
+        return None
+    prints: list[str] = []
+    for entry in listed:
+        if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
+            return None
+        if entry["target"] != "tag":
+            continue
+        ruleset_id = entry.get("id")
+        if not isinstance(ruleset_id, int) or isinstance(ruleset_id, bool):
+            return None
+        detail = _get_json(repo, f"rulesets/{ruleset_id}")
+        if not isinstance(detail, dict):
+            return None
+        rules = detail.get("rules")
+        conditions = detail.get("conditions")
+        bypass = detail.get("bypass_actors")
+        enforcement = detail.get("enforcement")
+        ref_name = conditions.get("ref_name") if isinstance(conditions, dict) else None
+        if not isinstance(rules, list) or not isinstance(ref_name, dict):
+            return None
+        if not isinstance(bypass, list) or not isinstance(enforcement, str):
+            return None
+        include = _str_list(ref_name.get("include"))
+        exclude = _str_list(ref_name.get("exclude"))
+        if include is None or exclude is None:
+            return None
+        types: list[str] = []
+        for rule in rules:
+            if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
+                return None
+            types.append(rule["type"])
+        prints.append(
+            f"{enforcement}; rules={'+'.join(sorted(types))}; "
+            f"include={','.join(sorted(include))}; "
+            f"exclude={','.join(sorted(exclude))}; bypass={len(bypass)}"
+        )
+    return " | ".join(sorted(prints)) or "none"
+
+
+def private_reporting_state(repo: str) -> str | None:
+    data = _get_json(repo, "private-vulnerability-reporting")
+    return _on_off(data.get("enabled")) if isinstance(data, dict) else None
+
+
+def admin_bypass_state(repo: str) -> str | None:
+    """Whether repo admins may bypass each publish environment's rules, as `name=on|off`."""
+    parts: list[str] = []
+    for name in sorted(REQUIRED_ENVIRONMENTS):
+        data = _get_json(repo, f"environments/{name}")
+        state = _on_off(data.get("can_admins_bypass")) if isinstance(data, dict) else None
+        if state is None:
+            return None
+        parts.append(f"{name}={state}")
+    return ", ".join(parts)
+
+
+def sha_pinning_state(repo: str) -> str | None:
+    data = _get_json(repo, "actions/permissions")
+    return _on_off(data.get("sha_pinning_required")) if isinstance(data, dict) else None
+
+
+def _scanning_status(repo_data: dict[str, Any] | None, key: str) -> str | None:
+    """One `security_and_analysis` feature's status, "enabled" or "disabled"; else None."""
+    if repo_data is None:
+        return None
+    security = repo_data.get("security_and_analysis")
+    block = security.get(key) if isinstance(security, dict) else None
+    status = block.get("status") if isinstance(block, dict) else None
+    return status if status in ("enabled", "disabled") else None
+
+
+def watched_settings(repo: str, repo_data: dict[str, Any] | None) -> list[WatchedSetting]:
+    """Read the settings `--check` watches without applying them (GM-33)."""
+    return [
+        WatchedSetting("tag ruleset", WANTED_TAG_RULESET, tag_ruleset_state(repo)),
+        WatchedSetting(
+            "private vulnerability reporting",
+            WANTED_PRIVATE_REPORTING,
+            private_reporting_state(repo),
+        ),
+        WatchedSetting("environment admin bypass", WANTED_ADMIN_BYPASS, admin_bypass_state(repo)),
+        WatchedSetting("actions SHA pinning required", WANTED_SHA_PINNING, sha_pinning_state(repo)),
+        WatchedSetting(
+            "secret scanning non-provider",
+            WANTED_NON_PROVIDER_PATTERNS,
+            _scanning_status(repo_data, "secret_scanning_non_provider_patterns"),
+        ),
+        WatchedSetting(
+            "secret scanning validity checks",
+            WANTED_VALIDITY_CHECKS,
+            _scanning_status(repo_data, "secret_scanning_validity_checks"),
+        ),
+    ]
 
 
 def report_state(
     repo: str,
     contexts: list[str] | None = None,
     derivation_error: ValueError | None = None,
-) -> None:
-    """Print live settings plus a two-way comparison against what this script would require."""
+    check_watched: bool = True,
+) -> bool:
+    """Print live settings plus a two-way comparison against what this script would require.
+
+    Returns whether immutable releases read back as enabled, branch protection and both publish
+    environments could be read, and every watched setting read back at its wanted value. The docs
+    pin the action by release tag and rely on the first, so both `--check` and a converge run fail
+    when it is not confirmed. A gate never passes on an answer it did not get, so an unreadable one
+    fails both too. The watched settings are check-only: a converge run never writes them, so only
+    `--check` reads them.
+    """
     succeeded, out = _gh(["api", f"repos/{repo}"])
+    data: dict[str, Any] | None = None
     if succeeded:
         data = json.loads(out)
         _log("Live repo settings:")
@@ -492,12 +817,21 @@ def report_state(
     else:
         _warn("Could not read repo settings.")
 
+    immutable = immutable_releases_enabled(repo)
+    shown = {True: "enabled", False: "DISABLED", None: "?"}[immutable]
+    print(f"    {'immutable releases':34} {shown}")
+    if immutable is not True:
+        _warn("Immutable releases are not confirmed on. The docs pin the action by release tag,")
+        print("         which is only safe while a published release cannot be changed.")
+
     succeeded, out = _gh(["api", f"repos/{repo}/branches/main/protection"])
-    print(f"    {'branch protection (main)':34} {'ENABLED' if succeeded else 'not set'}")
-    checks = LiveRequiredChecks(readable=False, configured=False)
+    checks = _checks_in(succeeded, out)
+    shown = "ENABLED" if succeeded else "not set" if checks.readable else "?"
+    print(f"    {'branch protection (main)':34} {shown}")
+    if not checks.readable:
+        _warn("Branch protection on 'main' could not be read, so this run fails.")
     if succeeded:
         protection = json.loads(out)
-        checks = required_checks_of(protection)
         for key in ("enforce_admins", "required_conversation_resolution"):
             print(f"    {key:34} {(protection.get(key) or {}).get('enabled')}")
     print(f"    {'required status checks':34} {checks.describe()}")
@@ -536,7 +870,7 @@ def report_state(
         _warn(f"Checks this spec would ADD: {sorted(added)}")
 
     if computed:
-        unproducible = sorted(computed - producible_contexts())
+        unproducible = sorted(computed - all_producible_contexts())
         if unproducible:
             _warn(f"Required contexts that NO job can report on a pull request: {unproducible}")
             print("         GitHub waits for a required context forever, so writing this spec")
@@ -548,13 +882,44 @@ def report_state(
         for context in advisory:
             print(f"    {context}")
 
+    _log("Deployment branch policies  [which refs may reach a publish index]:")
+    gates_read = checks.readable
+    for environment, required in sorted(REQUIRED_ENVIRONMENTS.items()):
+        policy = live_environment_policy(repo, environment)
+        gates_read = gates_read and policy.readable
+        print(f"    {environment:34} {policy.describe()}")
+        if policy.absent:
+            _warn(f"'{environment}' has NO deployment branch policy: every ref may publish to it.")
+            print("         publish.yml and docs/releasing.md both describe this as a live gate.")
+        missing = policy.missing(required)
+        if missing and policy.readable:
+            _warn(f"Ref patterns this spec would ADD to '{environment}': {sorted(missing)}")
+        extra = sorted(set(policy.policies) - set(required))
+        if extra:
+            # Reported, never written away: an extra pattern may be a deliberate manual addition,
+            # and silently deleting one would make this script reduce a control it exists to hold.
+            _log(f"    '{environment}' also allows (not managed here): {extra}")
+
+    watched = watched_settings(repo, data) if check_watched else []
+    if check_watched:
+        _log("Watched settings  [read, never written; today's values are the wanted ones]:")
+    for setting in watched:
+        print(f"    {setting.label:34} {setting.live if setting.live is not None else '?'}")
+        if setting.live is None:
+            _warn(f"'{setting.label}' could not be read (wanted '{setting.wanted}').")
+        elif setting.drifted:
+            _warn(f"'{setting.label}' DRIFTED: read '{setting.live}', wanted '{setting.wanted}'.")
+    return immutable is True and gates_read and not any(s.drifted for s in watched)
+
 
 # ---------------------------------------------------------------------------------------------
 # Applying settings
 # ---------------------------------------------------------------------------------------------
 
 
-def _apply(desc: str, args: list[str], payload: dict | None, on_fail: str, dry_run: bool) -> bool:
+def _apply(
+    desc: str, args: list[str], payload: dict[str, Any] | None, on_fail: str, dry_run: bool
+) -> bool:
     """Apply one setting via ``gh api``; return whether it succeeded.
 
     Never raises: a failed setting is reported (a warn), not fatal to the run — each setting is
@@ -581,7 +946,7 @@ def _apply(desc: str, args: list[str], payload: dict | None, on_fail: str, dry_r
     else:
         _warn(on_fail)
         if out:
-            print(f"         gh: {out.splitlines()[0][:140]}")
+            print(f"         {_first_line(out)}")
     return succeeded
 
 
@@ -597,14 +962,14 @@ def _failure_count(results: list[bool]) -> int:
     return sum(1 for ok in results if not ok)
 
 
-def protection_payload(workflows: pathlib.Path | None = None) -> dict:
+def protection_payload(workflows: pathlib.Path | None = None) -> dict[str, Any]:
     """The branch-protection spec for `main`.
 
     Solo repo => required approving reviews = 0 (self-approval is impossible, so a nonzero count
     would deadlock every PR). CODEOWNERS review stays advisory.
     """
     return {
-        "required_status_checks": {"strict": True, "contexts": required_contexts(workflows)},
+        "required_status_checks": {"strict": True, "contexts": all_required_contexts(workflows)},
         "enforce_admins": True,
         "required_pull_request_reviews": {
             "required_approving_review_count": 0,
@@ -635,7 +1000,7 @@ def main(argv: list[str] | None = None) -> int:
     contexts: list[str] | None = None
     derivation_error: ValueError | None = None
     try:
-        contexts = required_contexts()
+        contexts = all_required_contexts()
     except ValueError as exc:
         derivation_error = exc
 
@@ -643,8 +1008,8 @@ def main(argv: list[str] | None = None) -> int:
     # failure is exactly what the operator needs to see, and hiding the live state behind it
     # would leave them guessing at what protection actually looks like.
     if args.check:
-        report_state(args.repo, contexts, derivation_error)
-        return 1 if derivation_error is not None else 0
+        settings_confirmed = report_state(args.repo, contexts, derivation_error)
+        return 1 if derivation_error is not None or not settings_confirmed else 0
 
     if derivation_error is not None or contexts is None:
         print(
@@ -653,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     _log(f"Hardening {args.repo}{' (dry run)' if args.dry_run else ''}")
-    _log(f"Required status checks, derived from the workflows: {contexts}")
+    _log(f"Required status checks (workflow-derived + App checks): {contexts}")
 
     # Every `_apply` call's success is tracked here so `main`'s exit code reflects whether the
     # writes actually landed — collecting failures, not just warning about them, is what lets a
@@ -704,6 +1069,16 @@ def main(argv: list[str] | None = None) -> int:
             args.dry_run,
         )
     )
+    # The docs pin the action by release tag, so a published release must not be editable.
+    applied.append(
+        _apply(
+            "Immutable releases enabled.",
+            ["-X", "PUT", f"repos/{args.repo}/immutable-releases"],
+            None,
+            "Could not enable immutable releases.",
+            args.dry_run,
+        )
+    )
 
     # Nested JSON, so it goes in on stdin via `--input -`: `--raw-field` expects key=value and
     # cannot round-trip a nested object.
@@ -723,6 +1098,60 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
 
+    # Environment policies converge BEFORE the branch-protection drift guards below, which can
+    # `return 1`. They are genuinely independent controls -- one governs who may merge, the other
+    # which refs may publish to an index -- so a branch-protection problem must not silently stop
+    # the publish gate from converging. Placing this after those guards did exactly that, which a
+    # reviewer caught: the failure fired precisely when the repo was already misconfigured, the
+    # worst moment to also lose the supply-chain control. Each required pattern is applied on its
+    # own -- POSTing one that already exists is an error GitHub reports, so the live set is read
+    # first and only genuinely-missing patterns are written. Nothing is ever deleted here.
+    for environment, required in sorted(REQUIRED_ENVIRONMENTS.items()):
+        policy = live_environment_policy(args.repo, environment)
+        if not policy.readable:
+            # Counted as a failure, not merely warned about. Leaving it out of `applied` let a run
+            # that never managed to READ an environment still exit 0 -- the operator's only signal
+            # would say "converged" about a publish gate this run never even looked at. That is the
+            # same pass-without-checking shape this script exists to close, so an unreadable
+            # environment is a failed run, exactly as a failed write is.
+            _warn(f"Could not read the '{environment}' environment; its policy was NOT verified.")
+            print(f"         {policy.describe()}")
+            applied.append(False)
+            continue
+        if policy.absent:
+            applied.append(
+                _apply(
+                    f"'{environment}': custom deployment branch policies turned on.",
+                    ["-X", "PUT", f"repos/{args.repo}/environments/{environment}"],
+                    {
+                        "deployment_branch_policy": {
+                            "protected_branches": False,
+                            "custom_branch_policies": True,
+                        }
+                    },
+                    f"Could not turn on custom branch policies for '{environment}'.",
+                    args.dry_run,
+                )
+            )
+        for name, kind in sorted(policy.missing(required)):
+            applied.append(
+                _apply(
+                    f"'{environment}': allow {name} ({kind}) to deploy.",
+                    [
+                        "-X",
+                        "POST",
+                        f"repos/{args.repo}/environments/{environment}/deployment-branch-policies",
+                        "-f",
+                        f"name={name}",
+                        "-f",
+                        f"type={kind}",
+                    ],
+                    None,
+                    f"Could not add the {name} ({kind}) policy to '{environment}'.",
+                    args.dry_run,
+                )
+            )
+
     # The ratchet, in both directions. Removing a live check and adding a check nothing reports are
     # equally destructive, and only one of them used to be caught.
     #
@@ -730,6 +1159,11 @@ def main(argv: list[str] | None = None) -> int:
     # already requires something this spec does not, the spec is behind, and writing REDUCES
     # the gate.
     live = live_required_checks(args.repo)
+    if not live.readable:
+        _warn("Branch protection NOT written: the live checks could not be read, so this run can't")
+        print("         tell whether the write would drop one. Fix the read, then re-run.")
+        print(f"         {live.describe()}")
+        return 1
     dropped = set(live.contexts) - set(contexts)
     if dropped:
         _warn(f"Branch protection NOT written: this spec would drop {sorted(dropped)}.")
@@ -742,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
     # and the same PUT sets `enforce_admins: True`, which closes the escape hatch that would let
     # an admin merge past it. This is the failure that follows removing a workflow's pull_request
     # trigger: the required list stops matching anything CI can produce.
-    unproducible = sorted(set(contexts) - producible_contexts())
+    unproducible = sorted(set(contexts) - all_producible_contexts())
     if unproducible:
         _warn(f"Branch protection NOT written: no job reports {unproducible} on a pull request.")
         print("         With strict: True that would block every PR on 'main' permanently, and")
@@ -773,7 +1207,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.dry_run:
         print()
-        report_state(args.repo, contexts)
+        # The read-back counts as a setting: a PUT that "succeeded" but left releases mutable has
+        # not converged, and the docs' tag pins depend on it.
+        applied.append(report_state(args.repo, contexts, check_watched=False))
 
     failed = _failure_count(applied)
     if failed:

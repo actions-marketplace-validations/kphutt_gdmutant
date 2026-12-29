@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from markdown_headings import headings, slug
 
 from gdmutant.adapters.gdscript import _IGNORE_MARKER
 from gdmutant.engine.report import _STATUS, SCHEMA_VERSION
@@ -88,7 +89,8 @@ def test_no_tracked_agent_tool_config() -> None:
             ["git", "ls-files", "--", ".claude/", ".cursor/", ".aider*"],
             cwd=_REPO,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except OSError:  # pragma: no cover - git absent
@@ -96,3 +98,57 @@ def test_no_tracked_agent_tool_config() -> None:
     if listed.returncode != 0:  # pragma: no cover - not a git work tree (e.g. an sdist)
         pytest.skip("not a git work tree")
     assert listed.stdout == "", f"tool-specific config must not be tracked:\n{listed.stdout}"
+
+
+def _contents() -> list[tuple[int, str]]:
+    """The Contents list as (heading level, anchor), one per link, level read from the indent."""
+    block = _text().split("\n**Contents**\n", 1)[1].split("\n## ", 1)[0]
+    found = []
+    for line in block.splitlines():
+        if not line.strip():
+            continue
+        entry = re.fullmatch(r"( *)- \[[^\]]+\]\(#([^)]+)\)", line)
+        assert entry, f"Contents has a line that is not a link to a section: {line!r}"
+        found.append(entry.groups())
+    return [(len(indent) // 2 + 2, anchor) for indent, anchor in found]
+
+
+def test_contents_lists_every_section_in_order_under_its_parent() -> None:
+    # Contents must hold one link per `##`, `###` and `####` heading, in the guide's order, nested
+    # by level. A section missing from it, a link to no heading, a misspelt anchor and a wrong
+    # nesting each make the two lists differ. A `#` line in a code block is not a heading.
+    wanted = [(level, slug(title)) for level, title in headings(_text()) if 2 <= level <= 4]
+    assert len({anchor for _, anchor in wanted}) == len(wanted), "two headings share an anchor"
+    assert _contents() == wanted
+
+
+def _flat() -> str:
+    return " ".join(_text().split())
+
+
+def test_guide_never_says_a_no_coverage_mutant_does_not_run_without_the_sample() -> None:
+    # A few no coverage mutants (the self-check sample) do run, against the whole suite. Every
+    # sentence that says one never runs, does not run or did not run has to name that sample.
+    for sentence in re.split(r"(?<=[.])(?<!e\.g\.)(?<!i\.e\.)\s", _flat()):
+        about_no_coverage = (
+            "no coverage" in sentence.lower()
+            or "NoCoverage" in sentence
+            or "no test reaches" in sentence
+        )
+        does_not_run = r"\bmutant\b.*\b(never|does not|did not) (runs|run|ran)\b"
+        if about_no_coverage and re.search(does_not_run, sentence):
+            assert "self-check sample" in sentence, sentence
+
+
+def test_guide_names_the_two_statuses_the_console_spells_differently() -> None:
+    # The console and job summary spell CompileError as `invalid` and RuntimeError as `error`.
+    assert (
+        "use different names for `CompileError` and `RuntimeError`: "
+        "`invalid` is `CompileError`, `error` is `RuntimeError`" in _flat()
+    )
+    assert "these last two" not in _flat()
+
+
+def test_options_table_names_the_sample_beside_not_running_no_coverage_mutants() -> None:
+    # The `--coverage-analysis` row says uncovered mutants are reported without running them.
+    assert "without running them, apart from the self-check sample" in _flat()

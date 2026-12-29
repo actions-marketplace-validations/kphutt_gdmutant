@@ -1,10 +1,13 @@
 """Tests for the GDScript adapter's mutation half."""
 
+import pytest
+
 from gdmutant.adapters.gdscript import (
     STATEMENT_DELETION_ID,
     apply_mutant,
     find_sites,
     generate_mutants,
+    inert_ignore_comments,
     is_valid_gdscript,
     unknown_ignore_operators,
 )
@@ -137,6 +140,51 @@ def test_empty_ignore_brackets_are_reported_but_a_bare_marker_is_not() -> None:
     assert marks[2] is None and marks[3] == ""  # empty-brackets suppresses nothing; bare suppresses
 
 
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# gdmutant: ignored in tests",
+        "# gdmutant: ignore-next-line",
+        "# gdmutant: Ignore",
+        "# gdmutant ignore",
+        "#GDMUTANT:ignore",
+        "# gdmutant : ignore",
+        "# gdmutant-ignore",
+        "# gdmutant:: ignore",
+        "# gdmutant: ignore[comparison equal case",
+        "# gdmutant: ignore [comparison",
+    ],
+)
+def test_a_misspelled_ignore_comment_hides_nothing_and_is_reported(comment: str) -> None:
+    src = f"func f(a, b):\n\treturn a > b  {comment}\n"
+    assert all(m.ignore_reason is None for m in generate_mutants("f.gd", src))
+    assert inert_ignore_comments(src) == [2]
+
+
+def test_an_ignore_comment_on_its_own_line_is_reported() -> None:
+    src = "func f(a, b):\n\t# gdmutant: ignore\n\treturn a > b\n"
+    assert all(m.ignore_reason is None for m in generate_mutants("f.gd", src))
+    assert inert_ignore_comments(src) == [2]
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# gdmutant: ignore",
+        "#gdmutant:ignore same result",
+        "# gdmutant: ignore[comparison]",
+        "# gdmutant: ignore (same result)",
+        "# gdmutant: ignore: same result",
+        "# gdmutant: ignore same result, see [1",
+        "# run gdmutant on this file, and ignore the first survivor",
+        "# gdmutant ignores this file in CI",
+        "# gdmutant ignored",
+    ],
+)
+def test_a_working_ignore_comment_and_plain_prose_are_not_reported(comment: str) -> None:
+    assert inert_ignore_comments(f"func f(a, b):\n\treturn a > b  {comment}\n") == []
+
+
 def _stmt_deletions(src: str) -> dict[tuple[int, str], object]:
     return {
         (m.span.line, m.original): m
@@ -210,6 +258,65 @@ def test_statement_deletion_skips_a_typed_lambdas_sole_return() -> None:
     # The enclosing `-> void` function requires no return value, so its own body is unaffected here.
 
 
+def _property(declaration: str) -> str:
+    """A property whose setter and getter each hold a guarded ``return`` and a last statement."""
+    return (
+        f"{declaration}:\n"
+        "\tset(value):\n"
+        "\t\tif value < 0:\n"
+        "\t\t\treturn\n"
+        "\t\t_hp = value\n"
+        "\tget:\n"
+        "\t\tif _off:\n"
+        "\t\t\treturn 0\n"
+        "\t\treturn _hp\n"
+    )
+
+
+def test_statement_deletion_covers_the_bodies_of_a_property_with_no_type() -> None:
+    # The same code in `set_hp()` and `get_hp()` gives these four, so a property must too.
+    for declaration in ("var hp", "var hp = 3", "static var hp = 3"):
+        assert set(_stmt_deletions(_property(declaration))) == {
+            (4, "return"),
+            (5, "_hp = value"),
+            (8, "return 0"),
+            (9, "return _hp"),
+        }, declaration
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "var hp: int",
+        "var hp: int = 3",
+        "var hp := 3",
+        "static var hp: int = 3",
+        "@export var hp: int",
+    ],
+)
+def test_statement_deletion_keeps_the_last_return_of_a_typed_getter(declaration: str) -> None:
+    # Godot gives the getter the property's type, inferred or written, so without its last `return`
+    # the script does not load. The setter returns nothing, so its own `return` can still go.
+    assert set(_stmt_deletions(_property(declaration))) == {
+        (4, "return"),
+        (5, "_hp = value"),
+        (8, "return 0"),
+    }
+
+
+def test_statement_deletion_skips_a_typed_getter_with_no_last_return() -> None:
+    src = "var hp: int:\n\tget:\n\t\tif _off:\n\t\t\treturn 0\n\t\telse:\n\t\t\treturn 1\n"
+    assert not _stmt_deletions(src)
+
+
+def test_statement_deletion_reads_each_propertys_own_type() -> None:
+    # One typed and one untyped property, inside a class, so the wrong neighbour's type would show.
+    src = (
+        "class Unit:\n\tvar a: int:\n\t\tget:\n\t\t\treturn 1\n\tvar b:\n\t\tget:\n\t\t\treturn 2\n"
+    )
+    assert set(_stmt_deletions(src)) == {(7, "return 2")}
+
+
 def test_statement_deletion_skips_a_typed_lambda_return_with_no_backstop() -> None:
     # A typed lambda whose body ends in an if/else (no guaranteed fall-through return) must skip
     # both branch returns, mirroring the typed-function no-backstop case.
@@ -234,6 +341,132 @@ def test_find_sites_and_generate_thread_a_custom_catalog_through() -> None:
     assert {s.token for s in find_sites(src, catalog=custom)} == {"b"}
     mutants = generate_mutants("f.gd", src, catalog=custom)
     assert mutants and {(m.original, m.replacement) for m in mutants} == {("b", "c")}
+
+
+def test_a_node_path_separator_is_not_a_mutation_site() -> None:
+    # `$Sprite2D/Label` is Godot's shorthand for a path to a node, not a division, so the `/` is
+    # punctuation and swapping it for `*` does not make a changed program -- it names a different
+    # node. NF-5 cannot catch that: `$Sprite2D*Label` parses cleanly as two names multiplied. The
+    # skip has to happen at generation time, from the token's position in the grammar.
+    src = 'func f():\n\t$Sprite2D/Label.text = "x"\n'
+    assert not any(s.token == "/" for s in find_sites(src))
+    assert not any(m.operator_id == "arithmetic" for m in generate_mutants("f.gd", src))
+
+
+def test_every_separator_of_a_deep_node_path_is_skipped() -> None:
+    # One flat `path` node holds all three separators, the same shape as a multi-operand string
+    # concatenation: skipping only the first would leave the rest exactly as wrong as before.
+    assert find_sites("func f():\n\tvar n = $A/B/C/D\n") == []
+
+
+def test_a_unique_name_node_paths_marker_is_not_a_mutation_site() -> None:
+    # `%HealthBar` names a scene-unique node; that `%` is not modulo. Its mutants are dropped today
+    # only because `*HealthBar` happens not to parse, which is an accident rather than a decision --
+    # and the accident does nothing for the `/` in `%HealthBar/Bar`, which parses fine.
+    assert find_sites("func f():\n\tvar n = %HealthBar\n") == []
+    assert find_sites("func f():\n\tvar n = %HealthBar/Bar\n") == []
+
+
+def test_a_unique_name_segment_inside_a_path_is_skipped_too() -> None:
+    # `$A/%B` puts the `%` inside the `path` node itself rather than in a `unique_node_path`
+    # wrapper, so both spellings have to be read, not just the leading one.
+    assert find_sites("func f():\n\tvar n = $A/%B\n") == []
+
+
+def test_real_division_is_still_a_mutation_site() -> None:
+    # The direction that matters most: the skip is about where a `/` sits in the grammar, never
+    # about the character, so ordinary arithmetic keeps every site it had.
+    src = "func f(a, b):\n\treturn a / b\n"
+    assert any(s.token == "/" for s in find_sites(src))
+    assert any(m.operator_id == "arithmetic" for m in generate_mutants("f.gd", src))
+
+
+def test_a_division_sharing_a_line_with_a_node_path_is_still_a_mutation_site() -> None:
+    # Positions are skipped, not lines: the path's `/` (column 6) goes and the real division
+    # (column 22) stays, on the one line that holds both.
+    src = "func f(a):\n\t$Bar/Fill.scale = a / 2\n"
+    assert [(s.token, s.span.column) for s in find_sites(src)] == [("/", 22), ("2", 24)]
+
+
+def test_a_node_path_line_keeps_its_statement_deletion_mutant() -> None:
+    # The skip is scoped to the tokens that were never operators. Deleting the whole statement is
+    # still a genuine, killable change, so the line goes on being measured.
+    src = 'func f():\n\t$Sprite2D/Label.text = "x"\n'
+    assert {m.operator_id for m in generate_mutants("f.gd", src)} == {STATEMENT_DELETION_ID}
+
+
+#: One literal per numeric shape gdtoolkit tokenizes: plain, negative and zero-padded integers,
+#: floats written with a leading, trailing or bare point, exponents in both cases, hex and binary
+#: (including each at zero, where a bump decides its own sign), and digit separators in each.
+#: Used to check the numeric operator against gdtoolkit itself.
+_NUMERIC_LITERAL_FORMS = (
+    "0",
+    "42",
+    "-5",
+    "007",
+    "3.5",
+    "-3.5",
+    "0.016",
+    "1.0",
+    ".5",
+    ".9",
+    "1.",
+    "1e3",
+    "1.5e-3",
+    "1.5E+10",
+    "0x1f",
+    "0xFF",
+    "0x0F",
+    "0x0",
+    "-0xff",
+    "0b1010",
+    "0b0",
+    "07",
+    "1_000_000",
+    "999_999",
+    "1_000.5",
+    "0_007",
+    "0xFF_FF",
+    "0b1010_1010",
+)
+
+
+def test_float_hex_and_separated_literals_are_located_and_mutated() -> None:
+    # These forms produced zero mutants until the numeric operator learned to write them back, so a
+    # bound written `0.016` or `0xFF` was uncovered while the score read as though it were not.
+    # Floats are the costly half in Godot code: deltas, speeds, damping and durations are all one.
+    src = "func f():\n\tvar step = 0.016\n\tvar mask = 0xFF\n\tvar budget = 1_000_000\n"
+    assert [s.token for s in find_sites(src)] == ["0.016", "0xFF", "1_000_000"]
+    changes = {
+        (m.original, m.replacement)
+        for m in generate_mutants("f.gd", src)
+        if m.operator_id == "numeric"
+    }
+    assert changes == {
+        ("0.016", "0.017"),
+        ("0.016", "0.015"),
+        ("0xFF", "0x100"),
+        ("0xFF", "0xFE"),
+        ("1_000_000", "1_000_001"),
+        ("1_000_000", "999_999"),
+    }
+
+
+def test_every_numeric_literal_form_yields_two_mutants_that_are_valid_gdscript() -> None:
+    # The numeric operator now *writes* literals instead of only recognising them, so a rendering
+    # bug (a stray separator, a lost `0x`, a dropped point) would put source in front of Godot that
+    # it cannot load. gdtoolkit is the oracle: bump each form in real source and re-parse it. The
+    # last assertion is the strict one -- the replacement has to come back as a single literal
+    # token, which is what proves the operator's output is closed under its own recognition.
+    for literal in _NUMERIC_LITERAL_FORMS:
+        src = f"func f():\n\tvar x = {literal}\n"
+        assert [s.token for s in find_sites(src)] == [literal], literal
+        mutants = [m for m in generate_mutants("f.gd", src) if m.operator_id == "numeric"]
+        assert len(mutants) == 2, literal
+        for mutant in mutants:
+            mutated, valid = apply_mutant(mutant, src)
+            assert valid, f"{literal} -> {mutant.replacement!r} is not valid GDScript"
+            assert [s.token for s in find_sites(mutated)] == [mutant.replacement], mutant
 
 
 def test_negative_literal_is_located_and_mutated() -> None:
@@ -276,6 +509,40 @@ def test_new_operators_generate_valid_mutants() -> None:
     assert by_op["compound-assign"] == {("+=", "-=")}
     assert by_op["modulo"] == {("%", "*"), ("%", "/")}
     assert by_op["logical-not"] == {("not", "")}  # deletion, and the result still parses
+
+
+def test_logic_written_with_symbols_is_mutated_like_the_words() -> None:
+    src = "func f(a, b, c):\n\treturn a && !b || a != c\n"
+    found = {}
+    for m in generate_mutants("f.gd", src):
+        if m.operator_id in ("boolean", "logical-not"):
+            mutated, valid = apply_mutant(m, src)
+            assert valid
+            found[m.original] = mutated.splitlines()[1].strip()
+    assert found == {
+        "&&": "return a || !b || a != c",
+        "!": "return a && b || a != c",
+        "||": "return a && !b && a != c",
+    }
+
+
+def test_a_not_sign_is_skipped_when_removing_it_would_join_two_words() -> None:
+    # `return!a` would become `returna`, which parses but names nothing.
+    for line, found in {
+        "return!a": 0,
+        "return a and!a": 0,
+        "return!_a": 0,
+        "return!1": 0,
+        "return!(a)": 1,
+        "return! a": 1,
+        "return![a].is_empty()": 1,
+        "return !a": 1,
+        "return (!a)": 1,
+        "return a &&!a": 1,
+        "return !!a": 2,
+    }.items():
+        sites = find_sites(f"func f(a):\n\t{line}\n")
+        assert sum(s.token == "!" for s in sites) == found, line
 
 
 def test_arithmetic_modulo_is_a_mutation_site() -> None:
@@ -644,6 +911,12 @@ def test_a_property_with_no_initializer_is_left_alone() -> None:
         "\t\t\tpass\n"
     )
     assert any(s.token == ">" for s in find_sites(src))
+
+
+def test_a_property_with_no_initializer_does_not_end_the_search() -> None:
+    # The dead `4` comes after a property that has no initial value, and is still skipped.
+    src = "var a:\n\tget:\n\t\treturn 5\nvar b = 4:\n\tget:\n\t\treturn 6\n"
+    assert [site.token for site in find_sites(src)] == ["5", "6"]
 
 
 def test_property_accessor_bodies_are_still_mutated() -> None:

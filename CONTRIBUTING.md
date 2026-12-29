@@ -14,11 +14,9 @@ workflow below covers the whole process.
 Taking part here (issues, pull requests, discussion) means agreeing to the
 [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Before writing any code, check [`AGENTS.md`'s "Non-goals
-(v0.1)"](AGENTS.md#non-goals-v01) section for what's explicitly out of scope right now (coverage-
-gated mutant selection, an LLM-semantic mode, a second-language adapter). For anything nontrivial
-that isn't already covered there, open an issue first to talk it through, before sinking real time
-into a PR that might not fit.
+Before writing any code, read [`AGENTS.md`'s "Non-goals (v0.1)"](AGENTS.md#non-goals-v01) for what
+is out of scope right now. For anything nontrivial that isn't already covered there, open an issue
+first to talk it through, before sinking real time into a PR that might not fit.
 
 ## Development setup
 
@@ -39,7 +37,7 @@ uv run pre-commit install --hook-type pre-commit --hook-type pre-push
 ```
 
 Once installed, a secret scan runs on every commit, and lint, format, GDScript lint, types, audit
-and the license check run before every push. That takes six seconds.
+and the license check run before every push. That takes a few seconds.
 
 The test suite is deliberately not in that set. It is the only slow leg, and a push hook that takes
 minutes gets bypassed with `--no-verify`, which silently skips every other hook too, secret scan
@@ -63,35 +61,25 @@ Run this whether or not you installed the hooks. It is the only local command th
 Verify job, the test suite included:
 
 ```sh
-uv run python scripts/verify_local.py                       # lint, format, GDScript lint, types, tests, audit
-uv run python scripts/verify_local.py --job license-check   # the license gate
-uv run python scripts/verify_local.py --list                # print a job's commands without running them
+uv run python scripts/verify_local.py
 ```
 
 That script reads its commands out of `ci.yml` rather than restating them, so it cannot drift from
-what the hooks and the release-time gate run. [`AGENTS.md`](AGENTS.md) under "Build · test" spells
-the individual commands out, which is what you want when you only need one of them.
+CI or the release-time gate. [`AGENTS.md`'s "Build · test"](AGENTS.md#build--test) spells out the
+individual commands, a faster loop for while you write, and the live self-test that needs a real
+Godot.
 
-If your change adds or touches pure logic, run a local mutation-test pass too, advisory and
-opt-in, not part of `verify_local.py`:
-
-```sh
-uv run pre-commit run gdmutant-mutation --hook-stage manual
-```
-
-This is the same standard [`docs/mutation-testing.md`](docs/mutation-testing.md) holds this
-project's own suite to: green tests prove they don't fail, a mutation pass proves a bug on that
-line would actually be caught.
-
-The live self-test (`tests/test_selftest_live.py`) auto-skips unless you opt in with a real Godot.
-It has separate GdUnit4 and GUT cases, and each one skips on its own if its addon isn't installed,
-so install both to actually run the whole file rather than half of it silently:
+Run the mutation check on any change to code lines, before you open the PR and again after each
+later change to code lines. It covers the `.py` files under `gdmutant/` and `scripts/`. Check
+changes under `tests/` and the workflows by hand:
 
 ```sh
-python scripts/install_gdunit4.py                            # download + verify the GdUnit4 addon
-python scripts/install_gut.py                                # download + verify the GUT addon
-GDMUTANT_GODOT=/path/to/godot uv run pytest tests/test_selftest_live.py -v --no-cov
+uv run python scripts/check_mutation_baseline.py
 ```
+
+It is not part of `verify_local.py`. It is the same standard
+[`docs/mutation-testing.md`](docs/mutation-testing.md) holds this project's own suite to: green
+tests prove they don't fail, a mutation pass shows whether a bug on that line would be caught.
 
 ## Pull request guidelines
 
@@ -104,14 +92,10 @@ GDMUTANT_GODOT=/path/to/godot uv run pytest tests/test_selftest_live.py -v --no-
   existing records for the format) and, where relevant, reflected in `docs/design/`.
 - Commits and PRs carry no AI co-author trailer.
 - Add any new third-party dependency to `docs/credits.md` with its license.
-
-## Automated review
-
-Opening a PR triggers an automated advisory review that posts comments directly on the PR. It's a
-second look for issues that lint, types, and tests don't catch. It's advisory only: it doesn't
-block merging, and you don't have to act on every comment. Because of how it authenticates, its
-comments appear under the maintainer's own GitHub account. Each one is signed to make clear it's
-automated, not the maintainer reviewing by hand.
+- Note any change users will notice in `CHANGELOG.md`, under `[Unreleased]`.
+- The maintainer keeps [`gdmutant-backlog.md`](gdmutant-backlog.md),
+  [`gdmutant-archive.md`](gdmutant-archive.md) and [`gdmutant-notes.md`](gdmutant-notes.md), so
+  a PR never edits them. Name the issue your PR fixes with `Closes #NNN`.
 
 ## License
 

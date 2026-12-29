@@ -5,23 +5,39 @@ reaching a finding from the keyboard. Asserting on the generated HTML would only
 template. So `tests/js/harness.js` executes the shipped script against a recording DOM stand-in and
 prints what the page displayed; this module drives that and checks it.
 
-Skipped when `node` is not on PATH — the rest of the suite (and the whole CLI) stays Node-free.
+The rest of the suite (and the whole CLI) stays Node-free, but this module does not: it fails
+loudly, rather than skipping, when `node` is not on PATH. A silent skip here would let a machine
+missing `node` report a clean `pytest` run without ever exercising these 45 tests -- exactly the
+"gate that passes without checking anything" shape AGENTS.md calls out. `node` is pinned in
+`mise.toml`; run `mise install` to get it.
 """
 
 import json
 import os
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import two_sessions
+from launch_budget import COUNTER
+from template_cache import scratch_dir, session_root
 
 from gdmutant.engine.htmlreport import finding_key, render_html, report_view
 
 HARNESS = Path(__file__).resolve().parent / "js" / "harness.js"
 
-pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+if shutil.which("node") is None:
+    # Not a skip: a skip exits 0, and a machine missing `node` would then report a clean `pytest`
+    # run without ever having exercised these 45 tests. Fail the collection instead, so the run's
+    # exit code is non-zero and the reason is unmistakable in the output ("NOTCHECKED").
+    pytest.fail(
+        "NOTCHECKED: node is not on PATH, so tests/test_htmlreport_behaviour.py's 45 tests never "
+        "ran. node is pinned in mise.toml -- run `mise install` to get it.",
+        pytrace=False,
+    )
 
 _SOURCE = "func f(a, b):\n\tif a > b and a < b:\n\t\treturn 0\n\treturn a + b\n"
 
@@ -116,6 +132,72 @@ def _unscored_report() -> dict[str, Any]:
     )
 
 
+#: Killed and no-coverage mutants only, no survivor. No coverage shares the survivor's red, and
+#: the legend once captioned it "survived: no test caught it", which is false of a line no test ran.
+def _no_coverage_report() -> dict[str, Any]:
+    return _report(
+        [
+            _mutant(2, 5, 6, "comparison", ">=", "NoCoverage"),
+            _mutant(3, 10, 11, "numeric", "1", "NoCoverage"),
+            _mutant(4, 11, 12, "arithmetic", "-", "Killed"),
+        ]
+    )
+
+
+#: Two files where a survived-only count and the real undetected count would disagree. ``x.gd`` has
+#: no Survived mutant at all, only NoCoverage ones, and would sort dead last under a key that counts
+#: Survived alone even though three of its four mutants are still unaddressed. ``y.gd`` has fewer
+#: unaddressed mutants overall but they are all Survived.
+#:
+#: ============ ========= ============ ======= ==========
+#: file         survived  no coverage  caught  undetected
+#: ============ ========= ============ ======= ==========
+#: ``x.gd``     0         3            1       3
+#: ``y.gd``     2         0            1       2
+#: ============ ========= ============ ======= ==========
+def _no_coverage_sort_report() -> dict[str, Any]:
+    return {
+        "schemaVersion": "2",
+        "files": {
+            "x.gd": {
+                "language": "gdscript",
+                "source": _SOURCE,
+                "mutants": [
+                    _mutant(2, 5, 6, "comparison", ">=", "NoCoverage"),
+                    _mutant(2, 11, 14, "boolean", "or", "NoCoverage"),
+                    _mutant(3, 10, 11, "numeric", "1", "NoCoverage"),
+                    _mutant(4, 11, 12, "arithmetic", "-", "Killed"),
+                ],
+            },
+            "y.gd": {
+                "language": "gdscript",
+                "source": _SOURCE,
+                "mutants": [
+                    _mutant(2, 5, 6, "comparison", ">=", "Survived"),
+                    _mutant(2, 11, 14, "boolean", "or", "Survived"),
+                    _mutant(4, 11, 12, "arithmetic", "-", "Killed"),
+                ],
+            },
+        },
+    }
+
+
+#: A line with two emoji, and a mark on each side of them. The columns count whole characters.
+_EMOJI_LINE = 'var s = 1 if "\U0001f600\U0001f600" > t else 2'
+
+
+def _emoji_report() -> dict[str, Any]:
+    report = _report(
+        [
+            _mutant(1, 9, 10, "numeric", "2", "Survived"),
+            _mutant(1, 19, 20, "comparison", ">=", "Survived"),
+            _mutant(1, 28, 29, "numeric", "3", "Killed"),
+        ]
+    )
+    report["files"]["a.gd"]["source"] = _EMOJI_LINE + "\n"
+    return report
+
+
 #: The findings' real addresses, taken from the view rather than written out here. The columns in
 #: `_MUTANTS` are *source* columns and the page's are tab-expanded, so any hand-written key would
 #: be quietly wrong — and a test that hard-codes what the code computes stops testing it.
@@ -124,22 +206,56 @@ KEYS = [
 ]
 
 
-@pytest.fixture(scope="module")
-def observed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+@pytest.fixture
+def observed() -> dict[str, Any]:
     """What the page displayed while the harness drove it."""
-    out = tmp_path_factory.mktemp("page")
+    root = session_root()
+    if root not in _OBSERVED:
+        _OBSERVED[root] = _observe()
+    return _OBSERVED[root]
+
+
+#: The harness run each pytest session's tests read, by `session_root`.
+#:
+#: Kept here rather than in a module-scoped fixture, because pytest-xdist can hand a worker this
+#: module's tests in more than one run of tests, and pytest sets a module fixture up again each
+#: time. Keyed on the session rather than kept for the process (``functools.cache``), because
+#: mutmut runs several sessions in one process: a page rendered in the first would be what every
+#: later session's tests read, so a mutant in `render_html` or `report_view` would never reach them.
+_OBSERVED: dict[Path, dict[str, Any]] = {}
+
+
+def _observe() -> dict[str, Any]:
+    """Render the pages and drive them once. Each session that runs any of these tests does this
+    exactly once in each process, so the launch is booked as work done once per process
+    (`tests/launch_budget.py`), not against whichever test asked first."""
+    out = scratch_dir()
     page = out / "report.html"
     multi, unscored = out / "multi.html", out / "unscored.html"
+    nocov = out / "nocov.html"
+    nocov_sort = out / "nocov_sort.html"
+    emoji = out / "emoji.html"
     page.write_text(render_html(_report(_MUTANTS)), encoding="utf-8")
     multi.write_text(render_html(_multi_report()), encoding="utf-8")
     unscored.write_text(render_html(_unscored_report()), encoding="utf-8")
-    result = subprocess.run(
-        ["node", str(HARNESS), str(page), str(multi), str(unscored)],
+    nocov.write_text(render_html(_no_coverage_report()), encoding="utf-8")
+    nocov_sort.write_text(render_html(_no_coverage_sort_report()), encoding="utf-8")
+    emoji.write_text(render_html(_emoji_report()), encoding="utf-8")
+    with COUNTER.once_per_process("the page harness, once per module"):
+        result = _run_harness(page, multi, unscored, nocov, nocov_sort, emoji)
+    parsed: dict[str, Any] = json.loads(result.stdout)
+    return parsed
+
+
+def _run_harness(*pages: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["node", str(HARNESS), *map(str, pages)],
         capture_output=True,
         text=True,
         # Explicit, because the harness prints UTF-8 and Windows would otherwise decode its output
         # as cp1252 — the same legacy-code-page trap that has bitten this CLI's console output.
         encoding="utf-8",
+        errors="replace",
         check=True,
         env={
             "HARNESS_OPS": json.dumps(_OPS),
@@ -152,8 +268,6 @@ def observed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if "SYSTEMROOT" in os.environ else {}),
         },
     )
-    parsed: dict[str, Any] = json.loads(result.stdout)
-    return parsed
 
 
 def test_the_page_opens_on_the_first_finding_rather_than_an_empty_panel(
@@ -375,6 +489,32 @@ def test_the_legend_explains_only_the_marks_the_pane_actually_drew(
         assert absent not in legend["all"], absent
 
 
+def test_the_legend_never_calls_a_no_coverage_mark_survived(observed: dict[str, Any]) -> None:
+    legend = observed["legend"]["noCoverage"]
+    # This report has no real survivor, so "survived" now shows nothing at all (see
+    # test_the_survived_filter_excludes_a_mutant_no_test_reaches) and the legend has nothing to
+    # explain.
+    assert legend["survived"] == ""
+    assert "survived" not in legend["all"], legend["all"]
+    assert "no test caught it" not in legend["all"], legend["all"]
+    assert "no coverage: no test runs this line" in legend["all"], legend["all"]
+    assert "caught by a test" in legend["all"]
+    # And a pane of survivors alone (a different report, one that does have a real survivor) still
+    # says survived, and says nothing about coverage.
+    assert "survived: no test caught it" in observed["legend"]["survived"]
+    assert "no coverage" not in observed["legend"]["all"]
+
+
+def test_the_survived_filter_excludes_a_mutant_no_test_reaches(observed: dict[str, Any]) -> None:
+    # This report has one Killed mutant and two NoCoverage ones, and no real survivor at all. The
+    # default filter is "survived", and NoCoverage shares the survivor's red class -- so a reader
+    # filtering to survivors used to get the two mutants no test ever ran instead of nothing.
+    assert observed["legend"]["noCoverage"]["survivedPos"] == "no findings"
+    # Switching to "all" still shows every mutant (three findings): the fix narrows "survived",
+    # not the report.
+    assert observed["legend"]["noCoverage"]["allPos"].endswith("of 3 findings")
+
+
 def test_the_legend_names_each_unscored_state_and_never_calls_an_errored_mutant_never_run(
     observed: dict[str, Any],
 ) -> None:
@@ -384,7 +524,7 @@ def test_the_legend_names_each_unscored_state_and_never_calls_an_errored_mutant_
     # opposite of what happened to the third.
     unscored = observed["legend"]["unscored"]
     assert "ignored: a <code># gdmutant: ignore</code> annotation, so it never ran" in unscored
-    assert "invalid: the mutation did not parse, so it never ran" in unscored
+    assert "invalid: the mutation did not parse or compile, so no test ran it" in unscored
     assert "errored: the runner failed while running it" in unscored
     assert "never run" not in unscored
 
@@ -455,10 +595,12 @@ def test_a_rare_count_clicked_from_the_index_opens_a_file_that_actually_has_one(
 # ---- the file index's sortable columns ----------------------------------------------------------
 
 
-def test_the_index_still_opens_on_most_survivors_first(observed: dict[str, Any]) -> None:
+def test_the_index_still_opens_on_most_undetected_mutants_first(observed: dict[str, Any]) -> None:
     # The default is the one order that answers "where do I start", and re-sorting must not become
     # a reason to change it. Score would be a worse default: 1 survivor in 5 mutants and 100 in 500
-    # both read 80%.
+    # both read 80%. None of these three files has a NoCoverage mutant, so this fixture alone cannot
+    # tell "undetected" apart from "survived" -- see test_the_index_sorts_and_shows_undetected_
+    # mutants_not_just_survived for the fixture that can.
     assert observed["sort"]["initial"] == ["a.gd", "b.gd", "c.gd"]
 
 
@@ -466,8 +608,8 @@ def test_clicking_a_column_re_sorts_and_clicking_it_again_reverses(
     observed: dict[str, Any],
 ) -> None:
     sort = observed["sort"]
-    assert sort["survivedAsc"] == ["c.gd", "b.gd", "a.gd"]
-    assert sort["survivedBack"] == sort["initial"]
+    assert sort["undetectedAsc"] == ["c.gd", "b.gd", "a.gd"]
+    assert sort["undetectedBack"] == sort["initial"]
     assert sort["file"] == ["a.gd", "b.gd", "c.gd"]
     assert sort["fileDesc"] == ["c.gd", "b.gd", "a.gd"]
 
@@ -484,6 +626,18 @@ def test_each_column_sorts_on_its_own_number_rather_than_re_drawing_the_same_ord
     # nothing surviving sorts to the top and the file with five survivors sits below it.
     assert sort["score"] == ["c.gd", "a.gd", "b.gd"]
     assert sort["score"] != sort["initial"]
+
+
+def test_the_index_sorts_and_shows_undetected_mutants_not_just_survived(
+    observed: dict[str, Any],
+) -> None:
+    # x.gd has no Survived mutant at all, only three NoCoverage ones and a Killed one. y.gd has two
+    # Survived and a Killed. A count that only tallied Survived would show x.gd as a clean 0 and
+    # sort it below y.gd, even though x.gd has more unaddressed mutants (3) than y.gd (2), and its
+    # score (25.0%) is worse than y.gd's (33.3%).
+    ns = observed["noCoverageSort"]
+    assert ns["initial"] == ["x.gd", "y.gd"]
+    assert ns["initialCounts"] == ["3", "2"]
 
 
 def test_a_re_sorted_row_still_opens_the_file_it_names(observed: dict[str, Any]) -> None:
@@ -574,3 +728,39 @@ def test_every_mark_is_a_real_button_so_tab_reaches_it() -> None:
     )
     assert 'class="mark ' not in page.replace('<button type="button" class="mark ', "")
     assert '<button type="button" class="mark ' in page.split("function paintSource", 1)[1]
+
+
+def test_marks_after_an_emoji_cover_the_characters_that_were_changed(
+    observed: dict[str, Any],
+) -> None:
+    # JavaScript counts an emoji as two characters and Python counts it as one.
+    assert observed["emoji"]["marks"] == ["1", "&gt;", "2"]
+    painted = observed["emoji"]["code"][0]
+    assert painted.replace("&gt;", ">").replace("&quot;", '"') == _EMOJI_LINE
+
+
+def test_the_triangle_sits_after_the_same_text_as_its_mark(observed: dict[str, Any]) -> None:
+    lead = observed["emoji"]["lead"].replace("&quot;", '"')
+    assert lead == 'var s = 1 if "\U0001f600\U0001f600" '
+
+
+def test_a_second_session_in_one_process_renders_the_page_again() -> None:
+    """mutmut runs several pytest sessions in one process. A page kept for the whole process
+    would be the first session's, so a mutant in `render_html` or `report_view` would never reach
+    these tests in a later one, and they would pass whatever it broke. Between the two sessions,
+    `report_view` is replaced by a mutant that raises, so only a page rendered again fails."""
+    test = test_the_page_opens_on_the_first_finding_rather_than_an_empty_panel.__name__
+    codes = two_sessions(
+        f"tests/test_htmlreport_behaviour.py::{test}",
+        textwrap.dedent(
+            """
+            from gdmutant.engine import htmlreport
+
+            def mutant(*args, **kwargs):
+                raise RuntimeError("a mutant in report_view")
+
+            htmlreport.report_view = mutant
+            """
+        ),
+    )
+    assert codes == (0, 1)

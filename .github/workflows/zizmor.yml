@@ -39,21 +39,24 @@ jobs:
       # so a new zizmor release can't silently change the gate. setup-uv is SHA-pinned like every other
       # action here (Dependabot bumps it); the zizmor version string is bumped alongside our other tool
       # pins (uv, godot).
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true # cache uv's global store — skips re-downloading the tool each run
 
-      # --persona=pedantic asserts SHA-pinning going forward (flags a tag-pinned or unpinned action,
-      # not just a completely unpinned one) and requires each granted permission to carry a comment —
-      # the drift-prevention this floor control exists for. Scoped to `.` (repo root), not just
+      # SHA-pinning of every action, `actions/*` included, is enforced by .github/zizmor.yml
+      # (`"*": hash-pin`), not by the persona: zizmor 1.14.2's default policy lets first-party
+      # actions be tag-pinned. --persona=pedantic requires each granted permission to carry a
+      # comment, the drift-prevention this floor control exists for. Scoped to `.` (repo root), not just
       # .github/workflows/: gdmutant also ships action.yml, a composite action other repos `uses:`
       # and trust, and zizmor lints that file's own shell steps and action pins too — a second
       # action definition later is covered for free. GH_TOKEN enables the online audits
       # (known-vulnerable-actions, stale-action-refs, impostor-commit, ref-confusion,
       # ref-version-mismatch); the default read-only token is enough. zizmor exits non-zero on any
-      # finding, which fails the step — this is a floor gate, not advisory.
+      # finding, which fails the step — this is a floor gate, not advisory. A GitHub API 5xx during
+      # the online audits is not a finding: scripts/run_zizmor.py retries it, then runs the offline
+      # audits only and prints a ::warning:: naming the audits that did not run. The pin stays here.
       - name: Lint workflows (zizmor)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uvx zizmor@1.14.2 --persona=pedantic .
+        run: python3 scripts/run_zizmor.py -- uvx zizmor@1.14.2 --persona=pedantic .

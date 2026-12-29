@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 import textwrap
 from collections.abc import Sequence
+from pathlib import Path
 
 from gdmutant.engine.mutants import Mutant
 
@@ -38,7 +39,8 @@ _EXPLAIN: dict[str, tuple[str, str, str]] = {
     "comparison": (
         # Deliberately not "they differ only on equal operands": `==` and `!=` are in the
         # comparison table too, and those two are complements that disagree on every input.
-        "Your tests pass whether this says `{a}` or `{b}`. They run this line, but never with an "
+        # "Checks", not "runs": a survivor does not say whether any test reached the line.
+        "Your tests pass whether this says `{a}` or `{b}`. No test checks this line with an "
         "input the two decide differently, so what this comparison decides is untested.",
         "Passing here is false confidence, not proof. A later refactor or merge that changes this "
         "comparison slips through green. If it has a right answer, no test guards it.",
@@ -75,7 +77,7 @@ _EXPLAIN: dict[str, tuple[str, str, str]] = {
         "which side each lands on.",
     ),
     "logical-not": (
-        "Your tests pass whether this condition is negated or not. No test runs this branch with "
+        "Your tests pass whether this condition is negated or not. No test checks this branch with "
         "the condition both ways.",
         "The guard could be inverted and nothing would fail: the wrong branch runs unchecked.",
         "Add a test that makes the condition true and another that makes it false, then "
@@ -123,10 +125,26 @@ ENUM_SECTION = "enum-member"
 #: and `helper.assert(`.
 _ASSERT_CALL_RE = re.compile(r"(?<![\w.])assert\s*\(")
 #: An `enum` declaration opening. Anchored at the start of the line, so a string or a comment
-#: mentioning "enum" cannot match. `assert`, `enum`, `_enclosing_func`'s `func` and the quote and
-#: comment syntax `_without_strings_and_comments` reads are the only language the explainer knows.
-#: Everything else it says is derived from the mutant alone.
+#: mentioning "enum" cannot match. The language the explainer knows is `assert`, `enum`,
+#: `_enclosing_func`'s declarations, the quote and comment syntax `_scan_line` reads, and the
+#: keywords `_operands` reads (`_EDGE`, `_EDGE_RE`, `_DOUBT` and `_DOUBT_RE`). Everything
+#: else it says is derived from the mutant alone.
 _ENUM_START_RE = re.compile(r"^\s*enum\b")
+#: Annotations in front of a declaration on its own line, as in `@rpc("any_peer") func`.
+#: Their arguments may hold one call or pair of brackets of their own.
+_ANNOTATIONS = r"\s*(?:@\w+\s*(?:\((?:[^()]|\([^()]*\))*\)\s*)?)*"
+#: A named function's opening line, and the name.
+_FUNC_RE = re.compile(_ANNOTATIONS + r"(?:static\s+)?func\s+(\w+)")
+#: A blank line or a comment. GDScript gives its indentation no meaning.
+_NOT_CODE_RE = re.compile(r"\s*(?:#|$)")
+#: What decides where a statement ends: a string (any of them may go on over several lines), a
+#: comment, a bracket, a line break after a ``\\``, and any other line break.
+_LAYOUT_RE = re.compile(
+    r'''"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\])*"'''
+    r"""|'''(?:\\.|[^\\])*?'''|'(?:\\.|[^'\\])*'"""
+    r"|#[^\n]*|[()\[\]{}]|\\\r?\n|\n",
+    re.DOTALL,
+)
 
 _ASSERT_EXPLAIN = (
     "This mutant sits inside an `assert`, and your tests pass either way. A weakened assertion "
@@ -179,11 +197,11 @@ def _without_strings_and_comments(text: str) -> str:
 
     This is the point where the module stops being language-neutral, and it says so rather than
     assuming it quietly. ``gdmutant/engine/`` holds no language specifics as a rule, but this file
-    already hardcodes ``assert``, ``enum`` and ``func``, so quote and comment syntax is one more
-    GDScript assumption in a file that carries several. The alternative is a full language parse
-    behind every reporting surface, which costs more than an explanation rule is worth. The three
-    forms read here (``"…"``, ``'…'`` and ``#``) are also Python's and Ruby's, so the reading holds
-    beyond GDScript.
+    already hardcodes ``assert``, ``enum``, ``func`` and the keywords `_operands` reads, so quote
+    and comment syntax is one more GDScript assumption in a file that carries several. The
+    alternative is a full language parse behind every reporting surface, which costs more than an
+    explanation rule is worth. The three forms read here (``"…"``, ``'…'`` and ``#``) are also
+    Python's and Ruby's, so the reading holds beyond GDScript.
 
     Two limits stay by design. A backslash hides the next character, which is GDScript's escape
     rule, so a quote written as an escape does not end the string it sits in. A triple-quoted body
@@ -192,6 +210,12 @@ def _without_strings_and_comments(text: str) -> str:
     `_closing_paren` reports as "this file does not read the way I assumed", and the caller answers
     by saying nothing at all.
     """
+    return _scan_line(text)[0]
+
+
+def _scan_line(text: str) -> tuple[str, bool]:
+    """What `_without_strings_and_comments` returns, and whether a string is still open at the end
+    of the line."""
     blanked = list(text)
     quote = ""
     escaped = False
@@ -205,11 +229,11 @@ def _without_strings_and_comments(text: str) -> str:
             elif char == quote:
                 quote = ""
         elif char == "#":
-            return "".join(blanked[:index]) + " " * (len(text) - index)
+            return "".join(blanked[:index]) + " " * (len(text) - index), False
         elif char in "\"'":
             quote = char
             blanked[index] = " "
-    return "".join(blanked)
+    return "".join(blanked), bool(quote)
 
 
 def _closing_paren(
@@ -323,6 +347,105 @@ def _in_enum(source_lines: Sequence[str], line_no: int) -> bool:
     return False
 
 
+#: ``start`` once `_operands` can name both sides (``{left}``, ``{right}``). Still the input only.
+_START_NAMED = {
+    "comparison": "Add a test where `{left}` equals `{right}`, and assert the result you expect. "
+    "That input separates `{a}` from `{b}`. Only you know the right result.",
+    "boolean": "Add a test where exactly one of `{left}` and `{right}` is true, and assert the "
+    "outcome.",
+}
+#: What an operand cannot reach past, at the operator's own bracket depth: the words and marks that
+#: open or close a whole expression, a lone ``=`` among them.
+_EDGE = r"(?<![\w.])(?:if|elif|else|while|return)(?!\w)|[,;:]|(?<![<>=!])=(?!=)"
+#: ``and``, ``or`` and ``not`` bind looser than a comparison, so they end its operands. In a
+#: boolean's operand ``not`` is part of the text, and a second ``and`` or ``or`` is a doubt.
+_EDGE_RE = {
+    "comparison": re.compile(_EDGE + r"|(?<![\w.])(?:and|or|not)(?!\w)"),
+    "boolean": re.compile(_EDGE),
+}
+#: Text that leaves an operand's extent, or how it groups, in doubt.
+_DOUBT = r"&&|\|\||\\|(?<![\w.])(?:and|or|if|else|as|when|await|func)(?!\w)"
+_DOUBT_RE = {
+    "comparison": re.compile(_DOUBT + r"|[<>=!]|(?<![\w.])(?:in|is)(?!\w)"),
+    "boolean": re.compile(_DOUBT),
+}
+#: ``is not`` is one operator, so its ``not`` does not end a comparison's side.
+_IS_NOT_RE = re.compile(r"(?<![\w.])is\s+not(?!\w)")
+#: The longest operand worth quoting. Past this the sentence is harder to read than the code.
+_OPERAND_MAX = 40
+
+
+def _depth(masked: str) -> int:
+    """How many more brackets `masked` opens than it closes."""
+    return sum((char in "([{") - (char in ")]}") for char in masked)
+
+
+def _inside_a_longer_statement(masked_above: Sequence[str]) -> bool:
+    """True when the lines above, back to the enclosing ``func``, leave a bracket open or end in a
+    backslash, so the next line is only part of a statement."""
+    depth = 0
+    code = [text.strip() for text in masked_above if text.strip()]
+    for index in reversed(range(len(code))):
+        depth += _depth(code[index])
+        if depth > 0:  # opened here and not closed below, whatever the lines above hold
+            return True
+        # A ``func`` right after an open bracket or a comma is a lambda, not the enclosing one.
+        in_a_list = index > 0 and code[index - 1].endswith(("(", "[", ","))
+        if code[index].startswith(("func ", "static func ")) and not in_a_list:
+            break
+    return depth < 0 or (bool(masked_above) and masked_above[-1].rstrip().endswith("\\"))
+
+
+def _operand_length(tokens: str, edges: set[int], opening: str, closing: str) -> int | None:
+    """How many characters of `tokens` the operand covers, reading away from the operator until an
+    edge or a bracket it did not open. ``None`` when the text runs out first."""
+    depth = 0
+    for index, char in enumerate(tokens):
+        if depth == 0 and (index in edges or char in closing):
+            return index
+        depth += (char in opening) - (char in closing)
+    return None
+
+
+def _operands(mutant: Mutant, source_lines: Sequence[str] | None) -> tuple[str, str] | None:
+    """The source text on each side of a mutated `comparison` or `boolean` operator, or ``None``
+    when the line does not say plainly what they are.
+
+    Textual, like `_assert_spans`: it can change an explanation, never a verdict or a score. A wrong
+    operand would send a reader off to write the wrong test, so every doubt answers ``None`` and the
+    operator's general advice stands."""
+    op, line_no, start = mutant.operator_id, mutant.span.line, mutant.span.column - 1
+    if op not in _START_NAMED or source_lines is None or line_no > len(source_lines):
+        return None
+    above = [_without_strings_and_comments(text) for text in source_lines[: line_no - 1]]
+    line, string_open = _scan_line(source_lines[line_no - 1])
+    end = start + len(mutant.original)
+    if string_open or (op == "comparison" and _IS_NOT_RE.search(line)):
+        return None
+    if line[start:end] != mutant.original or _depth(line) or _inside_a_longer_statement(above):
+        return None
+    before, after = line[:start], line[end:]
+    # Read leftward, an edge is met at its last character.
+    left_edges = {start - match.end() for match in _EDGE_RE[op].finditer(before)}
+    right_edges = {match.start() for match in _EDGE_RE[op].finditer(after)}
+    left_length = _operand_length(before[::-1], left_edges, ")]}", "([{")
+    if left_length is None:  # no edge before the operator: not a statement this reader knows
+        return None
+    right_length = _operand_length(after, right_edges, "([{", ")]}")
+    left = slice(start - left_length, start)
+    right = slice(end, len(line) if right_length is None else end + right_length)
+    raw = source_lines[line_no - 1]
+    if _DOUBT_RE[op].search(line[left]) or _DOUBT_RE[op].search(line[right]):
+        return None
+    code, comment, _ = raw[right].partition("#")
+    if comment and any(quote in raw for quote in "\"'"):  # that `#` may be inside a string
+        return None
+    texts = raw[left].strip(), code.strip()
+    # A backtick would end the code span the sentence puts each side in.
+    plain = all(0 < len(text) <= _OPERAND_MAX and "`" not in text for text in texts)
+    return texts if plain else None
+
+
 def context_section(
     original: str, line: int, column: int, source_lines: Sequence[str] | None
 ) -> str | None:
@@ -368,12 +491,18 @@ def _narrative(mutant: Mutant, source_lines: Sequence[str] | None = None) -> tup
     whose failure kills the process, or "add a test at the boundary this number sets" for an enum
     tag that has no boundary. Without the file (an unreadable source) the operator narrative still
     stands — accurate, just less specific.
+
+    On a comparison or a boolean whose two sides `_operands` can read, ``start`` names them.
     """
     section = context_section(mutant.original, mutant.span.line, mutant.span.column, source_lines)
     if section is not None:
         return _CONTEXT_EXPLAIN[section]
     gap_t, risk_t, start_t = _EXPLAIN.get(mutant.operator_id, _FALLBACK)
     fmt = {"a": mutant.original, "b": mutant.replacement}
+    operands = _operands(mutant, source_lines)
+    if operands is not None:
+        start_t = _START_NAMED[mutant.operator_id]
+        fmt["left"], fmt["right"] = operands
     return gap_t.format(**fmt), risk_t.format(**fmt), start_t.format(**fmt)
 
 
@@ -398,13 +527,53 @@ def _display_col(prefix: str, tabsize: int = 4) -> int:
     return col
 
 
+def _indent(line: str) -> int:
+    """How many characters of indentation `line` starts with."""
+    return len(line) - len(line.lstrip())
+
+
+def _statements(text: str) -> list[tuple[int, str]]:
+    """`text` as statements, each with the 0-based line it starts on.
+
+    A line that begins inside a string or brackets, or after a ``\\``, is part of the statement
+    above it: its indentation means nothing. A blank line or a comment is a statement too."""
+    found: list[tuple[int, str]] = []
+    line = start = depth = 0
+    for token in _LAYOUT_RE.finditer(text):
+        if token.group() in "([{":
+            depth += 1
+        elif token.group() in ")]}":
+            depth -= 1
+        elif token.group() == "\n" and depth == 0:
+            statement = text[start : token.start()]
+            found.append((line, statement))
+            line += statement.count("\n") + 1
+            start = token.end()
+    found.append((line, text[start:]))
+    return found
+
+
 def _enclosing_func(lines: list[str], line_no: int) -> str | None:
-    """The name of the ``func`` (or ``static func``) enclosing 1-based `line_no`, if any."""
-    for i in range(min(line_no, len(lines)) - 1, -1, -1):
-        stripped = lines[i].strip()
-        for kw in ("func ", "static func "):
-            if stripped.startswith(kw):
-                return stripped[len(kw) :].split("(", 1)[0].strip() or None
+    """The name of the ``func`` (or ``static func``) enclosing 1-based `line_no`, if any.
+
+    A ``func`` above the line encloses it only when it is indented less than the line's statement,
+    and less than every statement in between that the line is nested in. So a field of an inner
+    class, or a property's getter, is not put in the function that happens to sit above it."""
+    if not 0 < line_no <= len(lines):
+        return None
+    above = [text for first, text in _statements("\n".join(lines)) if first < line_no]
+    own = above.pop()
+    match = _FUNC_RE.match(own)
+    if match:
+        return match.group(1)
+    limit = _indent(own)
+    for statement in reversed(above):
+        if _indent(statement) >= limit or _NOT_CODE_RE.match(statement):
+            continue
+        match = _FUNC_RE.match(statement)
+        if match:
+            return match.group(1)
+        limit = _indent(statement)
     return None
 
 
@@ -412,11 +581,20 @@ def _block(label: str, text: str) -> list[str]:
     """A wrapped, hanging-indented ``label   text …`` paragraph."""
     head = "  " + label.ljust(7)
     indent = " " * len(head)
-    wrapped = textwrap.wrap(text, width=_WIDTH - len(head)) or [""]
+    # A line that ends at a hyphen inside quoted code would leave the hyphen in doubt.
+    wrapped = textwrap.wrap(text, width=_WIDTH - len(head), break_on_hyphens=False) or [""]
     return [head + wrapped[0]] + [indent + line for line in wrapped[1:]]
 
 
-def render_survivor(mutant: Mutant, source_lines: list[str] | None) -> list[str]:
+def passed_note(left_out: bool) -> str:
+    """What a surviving mutant shows about the tests. With `left_out`, some fail on every mutant
+    and are in no verdict (docs/decisions/0032), so "every test still passed" would be false."""
+    return "no test that passed before now fails" if left_out else "every test still passed"
+
+
+def render_survivor(
+    mutant: Mutant, source_lines: list[str] | None, left_out: bool = False
+) -> list[str]:
     """Render one survivor as the locked 7-slot block. `source_lines` is the file's lines (for the
     code + caret + enclosing function); when ``None`` (unreadable), those slots are omitted and the
     narrative still stands. Returns the block's lines (no trailing blank)."""
@@ -442,8 +620,13 @@ def render_survivor(mutant: Mutant, source_lines: list[str] | None) -> list[str]
     # the kind of change obvious, and the doc link still resolves to the right operator page. What a
     # reader scanning many entries across many files actually needs first is the file and the
     # function, so that's the leading line instead.
-    # The full path (as given, editors linkify ``path:line``) — unambiguous across a multi-file run.
-    out = [f"  {mutant.path}:{line_no}" + (f"   func {func}" if func else ""), ""]
+    # The full path (editors linkify ``path:line``) — unambiguous across a multi-file run. Rendered
+    # with `.as_posix()`, never a raw `str(Path(...))` (which renders backslashes on Windows), so a
+    # survivor reads identically on Linux, macOS and Windows and can be diffed across machines. This
+    # is the same reported-findings rule the `--dry-run` listing and the report's `files` keys
+    # follow; diagnostics that echo a path the caller typed (config errors, write failures) stay
+    # literal on purpose, so a typo stays visible.
+    out = [f"  {Path(mutant.path).as_posix()}:{line_no}" + (f"   func {func}" if func else ""), ""]
     if src is not None:
         out.append(f"   {line_no:>4} | {src.expandtabs(4)}")
         caret_at = _display_col(src[: col - 1])
@@ -453,7 +636,7 @@ def render_survivor(mutant: Mutant, source_lines: list[str] | None) -> list[str]
             change = f"removed  {a}"  # e.g. a `not` token dropped (logical-not)
         else:
             change = f"changed  {a}  to  {b}"
-        out.append(f"        | {' ' * caret_at}^  {change}: every test still passed")
+        out.append(f"        | {' ' * caret_at}^  {change}: {passed_note(left_out)}")
         out.append("")
     out += _block("gap", gap)
     out.append("")

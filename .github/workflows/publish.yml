@@ -7,12 +7,25 @@ name: Publish
 # seed the maintainer must do on pypi.org / test.pypi.org before either path can succeed.
 #
 # Two paths:
-#   - workflow_dispatch  -> build + publish to TestPyPI  (the deliberate dry-run)
+#   - workflow_dispatch  -> build + secret scan + publish to TestPyPI  (the deliberate dry-run)
 #   - release: published -> build + gate + publish to PyPI  (a real release)
 #
 # The build runs in its own job with NO elevated permissions; only the publish jobs get
 # `id-token: write`, and each is gated behind a protection-capable GitHub Environment
 # (`testpypi` / `pypi`). This keeps the OIDC-token job doing nothing but download+upload.
+#
+# THE DRY-RUN PATH IS NOT UNGUARDED. TestPyPI is a PUBLIC index and the upload happens under this
+# project's own trusted-publishing identity, so "it is only the throwaway index" is not a reason to
+# let an unreviewed, unscanned ref reach it. `workflow_dispatch` can be fired against any ref the
+# repository has, so `publish-testpypi` carries the one guard that is meaningful without a tag:
+# `secret-scan`, which runs on BOTH events and scans whichever commit is being built. The
+# tag-shaped guards cannot apply here and are not silently skipped by accident: `provenance`'s two
+# checks and `readme-images` need a tag that a rehearsal deliberately does not have. The `verify`
+# suite is deliberately not repeated either -- the dry-run exists to rehearse the OIDC upload path,
+# not to re-run CI, which `ci.yml` already ran on the pull request. The other half of this posture
+# is a deployment branch policy on the `testpypi` GitHub Environment, which is repository
+# configuration rather than workflow text; docs/releasing.md's one-time seed section carries it,
+# next to the `pypi` environment's own policy.
 #
 # THIS FILE HOLDS THE AUTHORITATIVE RELEASE GATE (ADR-0012) — see `provenance` and the five
 # verification jobs below it. It is authoritative because `release: published` is reachable
@@ -50,7 +63,8 @@ name: Publish
 # step comments for the full story. `ci.yml`'s secret-scan job runs the same direct-CLI approach,
 # pinned to the same v8.30.1, so the two paths can't quietly diverge again.
 #
-# Eight guards, all fail-closed, all before `publish-pypi` gets `id-token: write`:
+# Nine guards, all fail-closed, all before `publish-pypi` gets `id-token: write`. Guard 3 is the
+# only one that also gates the TestPyPI dry-run; the rest need a tag, which a rehearsal has not got:
 #   1. the tag matches the version in pyproject.toml      (scripts/check_release_tag.py)
 #   2. the released commit is an ancestor of main          (git merge-base --is-ancestor)
 #   3. no secret in history reachable from this commit     (gitleaks CLI direct, full history)
@@ -59,6 +73,7 @@ name: Publish
 #   6. license compliance                     (scripts/verify_local.py --job license-check)
 #   7. both Godot self-tests, real Godot        (scripts/run_selftest.py / run_selftest_gut.py)
 #   8. every image in the BUILT long description resolves  (scripts/check_readme_images.py)
+#   9. the release rehearsal passed on the released commit (scripts/check_rehearsal.py)
 #
 # ...and one check AFTER the upload, which is not a guard and does not pretend to be:
 #   `verify-published` installs the released version from PyPI into a clean environment and runs
@@ -81,16 +96,55 @@ jobs:
   # --- Build once: sdist + wheel, metadata-validated -------------------------
   # Runs with only the workflow-level `contents: read` — no OIDC here, so the build
   # backend's code never executes in a job that can mint a publishing credential.
+  #
+  # IT BUILDS PROVENANCE'S COMMIT, NOT WHATEVER THE DEFAULT REF RESOLVES TO. `provenance` exists to
+  # authoritatively resolve the released commit, and every verification job below checks out its
+  # answer. The artifact that actually gets UPLOADED has to come from that same commit, or the gate
+  # verifies one commit while the package ships another. This job used to have neither `needs:` nor
+  # a `ref:`, so the match rested on an implicit default (a `release` event's default ref happens to
+  # be `refs/tags/<tag>`) plus the tag ruleset that stops a tag being re-pointed. Both hold today,
+  # and neither was checked here. The job built to answer "which commit?" simply was not in the path
+  # of the job that produces the thing being uploaded. Now it is.
   build:
     name: Build distributions
+    # `provenance` is `release`-only, so on the workflow_dispatch dry-run it is skipped — and a
+    # skipped `needs:` skips this job too unless the `if:` overrides that default. `!cancelled()`
+    # rather than `always()`: it restores the job the same way without also resurrecting it on a
+    # cancelled run. The second clause keeps the release path fail-closed — no provenance success,
+    # no build — so this dependency can never soften the gate it was added to tighten.
+    needs: [provenance]
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch'
+      || needs.provenance.result == 'success')
     runs-on: ubuntu-24.04 # pinned (not ubuntu-latest) so a runner-image migration can't silently break us
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # On a release: the exact commit `provenance` resolved. On the dry-run: the dispatched
+          # ref, because there is no provenance job and no tag to resolve.
+          ref: ${{ github.event_name == 'release' && needs.provenance.outputs.sha || github.ref }}
           persist-credentials: false # this job never uses git creds — don't leave them on the runner
 
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      # The `ref:` above is an expression, and an expression that evaluates to an empty string does
+      # not fail — `actions/checkout` falls back to the default ref and the run stays green. That is
+      # the "gate that passes without checking anything" shape, so this says out loud which commit
+      # was built and refuses on a release if it is not the one provenance attested.
+      - name: Confirm the build is on provenance's commit
+        if: github.event_name == 'release'
+        env:
+          EXPECTED_SHA: ${{ needs.provenance.outputs.sha }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            # ASCII only, for the same reason guard 2 is: a guard that crashes on an encoding
+            # instead of reporting the problem is worse than no guard.
+            echo "::error::build checked out $actual but provenance attested '${EXPECTED_SHA}'. Refusing to build an artifact the release gate is not verifying."
+            exit 1
+          fi
+          echo "building provenance's commit: $actual"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true # cache uv's global store
@@ -102,16 +156,22 @@ jobs:
         run: uv run --with twine twine check dist/*
 
       - name: Upload dist as an artifact for the publish jobs
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
 
   # --- Dry-run path: TestPyPI via workflow_dispatch --------------------------
+  # `secret-scan` is a hard dependency, exactly like every guard in `publish-pypi`'s `needs:` — a
+  # red scan skips this job, and no `if: always()` exists to wave it through. It is here because
+  # this path uploads to a public index under the project's own trusted-publishing identity and can
+  # be fired against any ref: without it, a branch carrying a leaked credential could be packaged
+  # and published publicly with nothing having looked. See the header for why the tag-shaped guards
+  # are not (and cannot be) on this path.
   publish-testpypi:
     name: Publish to TestPyPI (dry-run)
-    needs: build
+    needs: [build, secret-scan]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -123,13 +183,13 @@ jobs:
       id-token: write # OIDC: mint the short-lived TestPyPI credential — the ONLY job that needs it
     steps:
       - name: Download the built distributions
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
 
       - name: Publish to TestPyPI (Trusted Publishing / OIDC)
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
 
@@ -147,9 +207,10 @@ jobs:
     name: Gate - the right version, the right commit
     if: github.event_name == 'release'
     runs-on: ubuntu-24.04 # pinned (not ubuntu-latest) so a runner-image migration can't silently break us
-    timeout-minutes: 10
+    timeout-minutes: 30 # guard 9 waits up to 20 minutes for a rehearsal still running
     permissions:
-      contents: read # checkout only
+      contents: read # checkout
+      actions: read # guard 9 reads this commit's Release rehearsal runs
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
@@ -205,6 +266,14 @@ jobs:
           fi
           echo "tag $TAG_NAME is on main ($commit)"
 
+      # Guard 9 - the rehearsal passed on this exact commit. It lives in this job, a hard need of
+      # publish-pypi, so a release published from the web UI meets it too. 0.1.7 shipped from a
+      # commit whose rehearsal was red while every other guard here was green.
+      - name: Verify the release rehearsal passed on the released commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check_rehearsal.py "$(git rev-parse HEAD)"
+
       - name: Summarize the gate decision
         if: always()
         env:
@@ -228,10 +297,18 @@ jobs:
   # (`fetch-depth: 0`), scanning the exact commit being released, not just its own diff. Runs the
   # gitleaks CLI directly (see the step below) -- the `gitleaks/gitleaks-action` wrapper doesn't
   # support `release` events at all.
+  #
+  # IT GUARDS BOTH PATHS. This is the one guard that does not need a tag to mean something, so it
+  # runs on the workflow_dispatch dry-run too and sits in `publish-testpypi`'s `needs:` — that path
+  # can be fired against any ref and uploads to a public index under this project's own identity.
+  # Same `!cancelled()` shape as `build` above, for the same reason and with the same fail-closed
+  # second clause: on a release, no provenance success means no scan and therefore no publish.
   secret-scan:
     name: Secret scan (gitleaks, full history)
-    needs: provenance
-    if: github.event_name == 'release'
+    needs: [provenance]
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch'
+      || needs.provenance.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -239,9 +316,31 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.provenance.outputs.sha }}
+          # The released commit on a release; the dispatched ref on a dry-run, which is the commit
+          # `build` packaged and `publish-testpypi` is about to upload.
+          ref: ${{ github.event_name == 'release' && needs.provenance.outputs.sha || github.ref }}
           fetch-depth: 0 # full history — the question here is "ever leaked", not "leaked in this diff"
           persist-credentials: false
+
+      # Same asymmetry `build` (above, in this same file) guards against with its own "Confirm the
+      # build is on provenance's commit" step: the `ref:` expression above evaluates to an empty
+      # string on a bug, `actions/checkout` falls back to the default ref instead of failing, and
+      # the run stays green having silently scanned the wrong commit. Traced whether that is
+      # actually reachable and it is not today (`provenance`'s own `resolve` step either prints a
+      # real sha or exits non-zero, which already fails `needs.provenance.result == 'success'` and
+      # skips this job via the `if:` above) -- but `build`'s check makes the same non-exploitability
+      # argument for itself, not for this job, so this stays honest on its own rather than relying
+      # on a sibling job's check to transitively cover it.
+      - name: Confirm the scan is on provenance's commit
+        if: github.event_name == 'release'
+        env:
+          EXPECTED_SHA: ${{ needs.provenance.outputs.sha }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::secret-scan checked out $actual but provenance attested '${EXPECTED_SHA}'. Refusing to trust a scan of a commit the release gate did not verify."
+            exit 1
+          fi
 
       # gitleaks/gitleaks-action (the wrapper this job used to reach for, and that ci.yml's
       # secret-scan job used until this same fast-follow) hardcodes its own supported-event list
@@ -278,7 +377,7 @@ jobs:
       # structured, downloadable report to work from, not just the console log. Matches that here.
       - name: Upload gitleaks report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gitleaks-results.sarif
           path: results.sarif
@@ -302,16 +401,16 @@ jobs:
           ref: ${{ needs.provenance.outputs.sha }} # the exact commit provenance resolved, not main's tip
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       # Pinned for the same reason ci.yml's own matching step is — see its comment.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.14.0"
 
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true
@@ -331,16 +430,16 @@ jobs:
           ref: ${{ needs.provenance.outputs.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       # Pinned for the same reason ci.yml's own matching step is — see its comment.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.14.0"
 
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true
@@ -361,11 +460,11 @@ jobs:
           ref: ${{ needs.provenance.outputs.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true
@@ -378,12 +477,23 @@ jobs:
 
   # --- Guard 6: both Godot self-tests, live -------------------------------------
   # Mirrors ci.yml's selftest-godot-run / selftest-gut-run steps, minus the path filter (release
-  # time always runs the full suite — there is no "docs-only tag" worth optimizing for) and minus
-  # the report-upload artifact (nothing downstream reads it here; pass/fail is all that matters).
+  # time always runs the full suite — there is no "docs-only tag" worth optimizing for), minus
+  # the report-upload artifact (nothing downstream reads it here; pass/fail is all that matters),
+  # and minus the gdUnit4 dogfood and the download caches (CI-only: a release downloads each
+  # addon fresh, and the README's "Verified at every release" row names only the pinned gdUnit4).
+  # The GdUnit4 job runs the same Godot matrix as ci.yml's worker, so every version the README lists
+  # under "Verified at every release" is verified at every release; GUT stays on the latest, as in
+  # ci.yml (the pinned GUT supports 4.7.x only). `publish-pypi` needs this job, and a matrix job in
+  # `needs:` counts as passed only when every cell passed. `tests/test_godot_versions.py` pins both
+  # lists to ci.yml's.
   selftest-godot:
     name: Self-test (real Godot, release-time)
     needs: provenance
     if: github.event_name == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.7.2", "4.5.2"]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -392,11 +502,11 @@ jobs:
           ref: ${{ needs.provenance.outputs.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true
@@ -405,14 +515,23 @@ jobs:
         run: uv sync --frozen
 
       - name: Set up Godot
-        uses: chickensoft-games/setup-godot@f166999204a4f2722c6fe042fbaa3b3ea0d9c789 # v2.4.1
+        uses: chickensoft-games/setup-godot@669df51f7f4c210f0b1d58fde5dd0a1b0f031c63 # v2.5.0
         with:
-          version: 4.7.0
+          version: ${{ matrix.godot }}
           use-dotnet: false
           cache: true
 
       - name: Godot smoke check
-        run: godot --version
+        # Same check as ci.yml's: fails unless the binary on PATH is the version asked for.
+        env:
+          WANT: ${{ matrix.godot }}
+        run: |
+          got="$(godot --version)"
+          echo "godot --version: $got (want $WANT)"
+          case "$got" in
+            "${WANT%.0}.stable."*) ;;
+            *) echo "::error::Godot on PATH is $got, not $WANT"; exit 1 ;;
+          esac
 
       - name: Live self-test (real Godot)
         run: python scripts/run_selftest.py
@@ -429,11 +548,11 @@ jobs:
           ref: ${{ needs.provenance.outputs.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: true
@@ -442,14 +561,23 @@ jobs:
         run: uv sync --frozen
 
       - name: Set up Godot
-        uses: chickensoft-games/setup-godot@f166999204a4f2722c6fe042fbaa3b3ea0d9c789 # v2.4.1
+        uses: chickensoft-games/setup-godot@669df51f7f4c210f0b1d58fde5dd0a1b0f031c63 # v2.5.0
         with:
-          version: 4.7.0
+          version: 4.7.2
           use-dotnet: false
           cache: true
 
       - name: Godot smoke check
-        run: godot --version
+        # Same check as ci.yml's: fails unless the binary on PATH is the version asked for.
+        env:
+          WANT: 4.7.2
+        run: |
+          got="$(godot --version)"
+          echo "godot --version: $got (want $WANT)"
+          case "$got" in
+            "${WANT%.0}.stable."*) ;;
+            *) echo "::error::Godot on PATH is $got, not $WANT"; exit 1 ;;
+          esac
 
       - name: Live self-test (real Godot + GUT)
         run: python scripts/run_selftest_gut.py
@@ -497,13 +625,13 @@ jobs:
           ref: ${{ needs.provenance.outputs.sha }} # the released commit's copy of the check
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       # The exact artifact publish-pypi will upload -- not a rebuild, which could differ.
       - name: Download the built distributions
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
@@ -544,13 +672,13 @@ jobs:
       id-token: write # OIDC: mint the short-lived PyPI credential — the ONLY job that needs it
     steps:
       - name: Download the built distributions
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
 
       - name: Publish to PyPI (Trusted Publishing / OIDC)
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   # --- After the upload: prove the published package installs and runs ----------
   # NOT A GATE, AND IT MUST NOT BE MISTAKEN FOR ONE. It runs after `publish-pypi`, so by the time
@@ -591,7 +719,7 @@ jobs:
           path: release-gate # never the working directory of anything below
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 

@@ -25,6 +25,8 @@ mutmut-run.log
 # trailing * also catches ad-hoc manual-testing dirs like .poodle-temp-manual/
 poodle-run.log
 .poodle-temp*/
+# scripts/benchmark.py's run history: timings belong to one machine, so they stay local
+.benchmarks/
 # Godot (test fixtures may include a small Godot project)
 .godot/
 # Godot self-test fixture (tests/test_selftest_live.py): the GdUnit4 addon is downloaded
@@ -51,3 +53,10 @@ Thumbs.db
 # in here by accident cannot be staged at all. tests/test_public_readiness.py pins that this
 # pattern is here and that git really does honour it.
 *private-terms*
+
+# The mutation workflow's per-mutant costs (scripts/mutmut_shards.py)
+.mutmut-costs/
+# The mutation workflow's drift re-test copy of the tree (scripts/mutmut_shards.py)
+.recheck/
+# Scratch folders tests make on the working directory's drive (tests/conftest.py cwd_scratch_dir)
+.test-scratch/

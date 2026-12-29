@@ -19,7 +19,7 @@ clean. Re-verify each license at the moment of use. Licenses and repos change.
 ## Interoperability / formats
 | Item | Use | License | Notes |
 |---|---|---|---|
-| `mutation-testing-elements` report schema (Stryker) | Report output format (renders in the shared HTML viewer) | Apache-2.0 | Adopting the schema *shape* is interoperability. If any schema files are ever vendored verbatim, add the Apache-2.0 NOTICE + attribution. |
+| `mutation-testing-elements` report schema (from the Stryker project) | Report output format (renders in the shared HTML viewer) | Apache-2.0 | Adopting the schema *shape* is interoperability. If any schema files are ever vendored verbatim, add the Apache-2.0 NOTICE + attribution. |
 
 ## Build / dev tools (not shipped, recorded for completeness)
 
@@ -30,7 +30,7 @@ binaries and the `uvx` / `uv run --with` invocations are listed alongside the de
 | Tool | Use | License |
 |---|---|---|
 | Godot Engine | Runs the GDScript test suites headlessly | MIT |
-| [GdUnit4](https://github.com/godot-gdunit-labs/gdUnit4) (v6.1.3) | GDScript test framework. Its addon is downloaded (not vendored) into the corpus fixture for the live self-test (`scripts/install_gdunit4.py`) | MIT |
+| [GdUnit4](https://github.com/godot-gdunit-labs/gdUnit4) (v6.2.3) | GDScript test framework. Its addon is downloaded (not vendored) into the corpus fixture for the live self-test (`scripts/install_gdunit4.py`) | MIT |
 | [GUT](https://github.com/bitwes/Gut) (v9.7.1) | GDScript test framework (peer JUnit adapter). Its addon is downloaded, not vendored, into the corpus fixture for the live self-test (`scripts/install_gut.py`) | MIT |
 | Python | Runtime | PSF |
 | uv | Dependency + environment manager | Apache-2.0 / MIT |
@@ -41,6 +41,7 @@ binaries and the `uvx` / `uv run --with` invocations are listed alongside the de
 | [zizmor](https://docs.zizmor.sh) | Static-analysis security lint for the GitHub Actions workflows (`zizmor.yml`, via `uvx` at a pinned version) | MIT |
 | ruff · mypy · pytest · pip-audit | Lint / typecheck / test / audit | MIT / MIT / MIT / Apache-2.0 |
 | [pytest-cov](https://github.com/pytest-dev/pytest-cov) | Coverage measurement during `pytest`, and the 100% line+branch floor | MIT |
+| [pytest-xdist](https://github.com/pytest-dev/pytest-xdist) | Runs the suite on every core in `ci.yml`'s Verify (`--numprocesses=auto`) | MIT |
 | [mutmut](https://github.com/boxed/mutmut) | Mutation-tests gdmutant's own Python suite (the dogfood check) | BSD-3-Clause |
 | [poodle](https://github.com/WiredNerd/poodle) | Mutation-tests the class-method bodies mutmut 3.x does not reach (`poodle.toml`) | MIT |
 | [pip-licenses](https://github.com/raimon49/pip-licenses) | Reads dependency license metadata for the license gate (`scripts/check_licenses.py`) | MIT |
@@ -50,8 +51,9 @@ binaries and the `uvx` / `uv run --with` invocations are listed alongside the de
 ## Prior art (studied for ideas only, no code copied)
 - hanse7962/GodotMutationTesting: unlicensed (all rights reserved). Studied for
   ideas only, no code used or adapted.
-- mutmut (BSD-3), Stryker / PIT (Apache-2.0), infection (BSD-3),
-  cargo-mutants (MIT): architecture and patterns studied. Patterns aren't copyrightable,
+- Other open-source mutation testers whose architecture and patterns were studied, with their
+  licenses: mutmut (BSD-3), Stryker and PIT (Apache-2.0), Infection (BSD-3), cargo-mutants (MIT).
+  This list is a license record, so it names the projects. Patterns aren't copyrightable,
   and these licenses permit adaptation with attribution. None of their code is copied here.
 
   mutmut appears twice on purpose. It is listed here for the ideas studied, and in the

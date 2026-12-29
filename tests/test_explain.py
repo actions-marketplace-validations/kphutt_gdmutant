@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
+import pytest
+
 from gdmutant.engine.explain import (
+    _CONTEXT_EXPLAIN,
+    _EXPLAIN,
+    _FALLBACK,
     ASSERT_SECTION,
     ENUM_SECTION,
     _block,
@@ -16,6 +24,7 @@ from gdmutant.engine.explain import (
 )
 from gdmutant.engine.mutants import Mutant
 from gdmutant.engine.spans import Span
+from gdmutant.engine.survivor_reference import SURVIVOR_REFERENCE
 
 
 def _mutant(op: str, original: str, replacement: str, line: int = 2, col: int = 6) -> Mutant:
@@ -33,18 +42,17 @@ _GOLDEN_COMPARISON = """\
       2 |     if _major > other._major:
         |               ^  changed  >  to  >=: every test still passed
 
-  gap    Your tests pass whether this says `>` or `>=`. They run this
-         line, but never with an input the two decide differently, so what
-         this comparison decides is untested.
+  gap    Your tests pass whether this says `>` or `>=`. No test checks
+         this line with an input the two decide differently, so what this
+         comparison decides is untested.
 
   risk   Passing here is false confidence, not proof. A later refactor or
          merge that changes this comparison slips through green. If it has
          a right answer, no test guards it.
 
-  start  Add a test that reaches this line with two equal operands (a
-         value compared to itself) and assert the result you expect. Equal
-         operands separate every comparison swap gdmutant makes. Only you
-         know the result, gdmutant reports the gap, not it.
+  start  Add a test where `_major` equals `other._major`, and assert the
+         result you expect. That input separates `>` from `>=`. Only you
+         know the right result.
 
   more   https://github.com/kphutt/gdmutant/blob/main/docs/survivors/README.md#comparison
 ──────────────────────────────────────────────────────────────────────────"""
@@ -54,6 +62,28 @@ def test_render_matches_the_golden_block_exactly() -> None:
     src = ["func is_greater(other):", "\tif _major > other._major:"]
     m = Mutant("V.gd", Span(2, 12, 2, 13), "comparison", ">", ">=")
     assert "\n".join(render_survivor(m, src)) == _GOLDEN_COMPARISON
+
+
+def test_no_explanation_says_whether_a_test_runs_the_line() -> None:
+    """A survivor alone does not say whether any test reached its line: with coverage analysis off,
+    one on a line no test runs reads the same."""
+    reference = [text for s in SURVIVOR_REFERENCE.values() for _, text in s]
+    explanations = [*_EXPLAIN.values(), _FALLBACK, *_CONTEXT_EXPLAIN.values()]
+    texts = [text for explanation in explanations for text in explanation] + reference
+    assert len(texts) > len(_EXPLAIN)
+    claim = re.compile(
+        r"\b(tests?|they|suite)\s+(runs?|reach(es)?|executes?|exercises?)\b", re.IGNORECASE
+    )
+    # "where a test can reach it" is advice about the fix, not a claim about the suite, and does not
+    # match.
+    assert [text for text in texts if claim.search(text)] == []
+
+
+def test_the_removed_not_explanation_says_the_branch_is_unchecked() -> None:
+    assert _EXPLAIN["logical-not"][0] == (
+        "Your tests pass whether this condition is negated or not. No test checks this branch "
+        "with the condition both ways."
+    )
 
 
 def test_full_block_shows_code_caret_and_enclosing_func() -> None:
@@ -133,6 +163,98 @@ def test_enclosing_func_handles_static_func_and_none() -> None:
     assert _enclosing_func(["func f(x = g()):", "\ty"], 1) == "f"
 
 
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        # After a function, but not in it.
+        (["func a():", "\tpass", "var top := 1"], None),
+        (["func a():", "\tpass", "class Inner:", "\tvar speed := 3"], None),
+        (["func a():", "\tpass", "enum E {", "\tONE = 1"], None),
+        (["func a():", "\tpass", "const C := [", "\t1"], None),
+        (["func a():", "\tpass", "static var s := [", "\t1"], None),
+        (["func a():", "\tpass", "@export var hp := 1:", "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", "var hp := 1:", "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", "static var hp := 1:", "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", "@export_range(0, 9) var hp:", "\tget:", "\t\treturn 1"], None),
+        (["class I:", "\tfunc b():", "\t\tpass", "\tvar hp:", "\t\tget:", "\t\t\tpass"], None),
+        # In a function, however the lines between them are laid out.
+        (["func a():", "\tif x:", "\t\treturn 1"], "a"),
+        (["func a():", "\tvar f := func(x):", "\t\treturn x > 1"], "a"),
+        (["func a():", "\tvar xs := [", "\t\t1"], "a"),
+        (["func a(", "\t\tx,", "\t\ty", "):", "\treturn x"], "a"),
+        (["func a(", "\t\tx = 1"], "a"),
+        (["func a():", "\tx = 1", "", "# a note", "\treturn x"], "a"),
+        (["func a():", "\tif x:", "", "\t\treturn x"], "a"),
+        (["class I:", "\tfunc b():", "\t\tif x:", " # a note", "\t\t\treturn x"], "b"),
+        (["static  func  a():", "\treturn 1"], "a"),
+        (["func a():", "    return 1"], "a"),
+        # A method of an inner class, not the function above the class.
+        (["func a():", "\tpass", "class I:", "\tfunc b():", "\t\treturn 1"], "b"),
+        (["class I:", "\tfunc b():", "\t\tpass", "func a():", "\treturn 1"], "a"),
+        (["class I:", "\tfunc b():", "\t\tpass", "\tvar speed := 3"], None),
+        # Annotations on the function's own line.
+        (["func a():", "\tpass", '@rpc("any_peer") func b():', "\treturn 1"], "b"),
+        (["func a():", "\tpass", "@tool @x static func b(): return 1"], "b"),
+        (["func a():", "\tpass", "@x(f(1)) func b():", "\treturn 1"], "b"),
+        (["func a():", "\tpass", "@x(", "\t1", ") func b():", "\treturn 1"], "b"),
+        # Annotations whose arguments hold brackets or line breaks.
+        (["func a():", "\tpass", "@x(0, f(9)) var hp := 1:", "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", "@x(f(g(9))) var hp := 1:", "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", '@x("A (1)") var hp := 1:', "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", '@x("A)") var hp := 1:', "\tset(v):", "\t\thp = v"], None),
+        (["func a():", "\tpass", "@x(", "\t0,", "\t10"], None),
+        # A line that goes on with the statement above, whatever its own indentation.
+        (["func a():", '\tvar q = """', "hello %d", '""" % (x + 1)'], "a"),
+        (["func a():", '\tvar q = """', "var speed = 1", '"""', "\treturn x"], "a"),
+        (["func a():", "\tvar q = '''", "var speed = 1", "'''", "\treturn x"], "a"),
+        (["func a():", '\tvar q = """', '\\""" "', "var s = 1", '"""', "\treturn x"], "a"),
+        (["func a():", '\tvar q = "', "var speed = 1", '"', "\treturn x"], "a"),
+        (["func a():", "\tvar q = '", "var speed = 1", "'", "\treturn x"], "a"),
+        (["func a():", '\tvar q = "\\"', "var speed = 1", '"', "\treturn x"], "a"),
+        (["func a():", "\tvar q = '\\'", "var speed = 1", "'", "\treturn x"], "a"),
+        (["func a():", "\treturn x > 1 \\", "and x < 5"], "a"),
+        (["func a():\r", "\treturn x > 1 \\\r", "and x < 5\r"], "a"),
+        (["func a():", "\tvar q = [", "1, {", "2: (", "3"], "a"),
+        (["func a():", "\tvar q = {", "1: 2"], "a"),
+        (["func a():", "\tvar q = (", "1"], "a"),
+        (["func a():", "\tvar q = {1: [", "2],", "3: 4"], "a"),
+        (["func a():", '\tvar q = """one \\', 'two ("""', "var top := 1"], None),
+        (["func a():", "\tvar q = [(1), {}]", "var top := 1"], None),
+        (["func a():", "\tvar q = '''", "it's", "var s = 1", "'''", "\treturn x"], "a"),
+        # A string ends at its own closing quote, not at an escaped one or a later string's.
+        (["func a():", '\tvar q = "[\\""', "var top := 1"], None),
+        (["func a():", "\tvar q = '[\\''", "var top := 1"], None),
+        (["func a():", "\tvar q = '''a'[\\''''", "var top := 1"], None),
+        (["func a():", '\tvar q = """', '\\"""', "var s = 1", '"""', "\treturn x"], "a"),
+        (["func a():", "\tvar q = '''", "\\'''", "var s = 1", "'''", "\treturn x"], "a"),
+        (["func a():", '\tvar q = """x"""', 'var top := """y"""'], None),
+        (["func a():", "\tvar q = '''x'''", "var top := '''y'''"], None),
+        # Any escape in a string is part of it, and so is a line break after a backslash.
+        (["func a():", '\tvar q = "\\n["', "var top := 1"], None),
+        (["func a():", "\tvar q = '\\n['", "var top := 1"], None),
+        (["func a():", '\tvar q = """\\n"["""', "var top := 1"], None),
+        (["func a():", "\tvar q = '''\\n'['''", "var top := 1"], None),
+        (["func a():", '\tvar q = "one \\', '["', "var top := 1"], None),
+        (["func a():", "\tvar q = 'one \\", "['", "var top := 1"], None),
+        # A quote or a bracket in a comment opens nothing, and one in a string closes nothing.
+        (["func a():", "\tpass # don't (", "var top := 1"], None),
+        (["func a():", '\tvar q = [")",', "1"], "a"),
+    ],
+)
+def test_enclosing_func_follows_the_indentation(lines: list[str], expected: str | None) -> None:
+    assert _enclosing_func(lines, len(lines)) == expected
+
+
+def test_enclosing_func_counts_every_line_of_a_statement() -> None:
+    lines = ["func a():", "\tvar q = [", "\t\t1,", "\t]", "\treturn 1", "func b():", "\tpass"]
+    assert [_enclosing_func(lines, n) for n in range(1, 8)] == ["a"] * 5 + ["b"] * 2
+
+
+@pytest.mark.parametrize("line_no", [-1, 0, 3])
+def test_enclosing_func_of_a_line_the_file_does_not_have(line_no: int) -> None:
+    assert _enclosing_func(["func a():", "\treturn 1"], line_no) is None
+
+
 def test_block_handles_empty_text() -> None:
     # A slot with empty text still renders its label line and nothing else (the ``or [""]`` guard).
     assert _block("gap", "") == ["  " + "gap".ljust(7)]
@@ -152,7 +274,7 @@ def test_survivor_report_fields_reuse_the_same_narrative_as_the_console_block() 
     m = _mutant("comparison", ">", ">=")
     description, status_reason = survivor_report_fields(m)
     gap, risk, start = (
-        "Your tests pass whether this says `>` or `>=`. They run this line, but never with an "
+        "Your tests pass whether this says `>` or `>=`. No test checks this line with an "
         "input the two decide differently, so what this comparison decides is untested.",
         "Passing here is false confidence, not proof. A later refactor or merge that changes this "
         "comparison slips through green. If it has a right answer, no test guards it.",
@@ -428,3 +550,181 @@ def test_rendered_survivors_link_to_the_section_that_explains_them() -> None:
 
     on_enum_mutant = _mutant("numeric", "0", "1", line=3, col=20)
     assert render_survivor(on_enum_mutant, _ENUM_LINES)[-2] == f"  more   {doc_url(ENUM_SECTION)}"
+
+
+def test_survivor_block_renders_its_path_posix_on_every_os() -> None:
+    # A survivor block is reported output: a reader reads it on one machine, a CI log shows it from
+    # another, and the two must agree. So its leading `path:line` renders POSIX everywhere, the same
+    # rule the --dry-run listing and the report's `files` keys already follow. Only the *reported*
+    # paths take this rule -- a diagnostic that echoes a path the caller typed (a config error, a
+    # write failure) still prints it literally, so a typo stays visible.
+    #
+    # The input is built with `Path(...)` instead of a hardcoded separator on purpose: `str()` here
+    # renders a backslash on Windows and a forward slash on POSIX, so a literal would make this
+    # assertion unsatisfiable on one of the two (see AGENTS.md's note on platform path rendering).
+    native = str(Path("corpus") / "turn_order.gd")
+    mutant = Mutant(native, Span(2, 12, 2, 13), "comparison", ">", ">=")
+
+    block = "\n".join(render_survivor(mutant, ["func can_act():", "\tif a > b:"]))
+
+    assert block.startswith("  corpus/turn_order.gd:2")
+    # Raw string, deliberately: written as "corpus\turn_order.gd" this is `corpus` + TAB, which no
+    # output can ever contain, so the assertion passes whether or not the fix works -- a gate that
+    # checks nothing. It shipped that way and a reviewer caught it.
+    assert r"corpus\turn_order.gd" not in block
+
+
+# ── naming the reader's own expressions in `start` ───────────────────────────────────────────────
+
+
+def _start_for(op: str, original: str, replacement: str, *lines: str) -> str:
+    """The `start` sentence for the one `original` on the last of `lines`, marked ``@…@``."""
+    col = lines[-1].index("@") + 1
+    source = [*lines[:-1], lines[-1].replace("@", "")]
+    mutant = _mutant(op, original, replacement, line=len(lines), col=col)
+    return survivor_report_fields(mutant, source)[1].split("\n\n")[1]
+
+
+@pytest.mark.parametrize(
+    ("line", "left", "right"),
+    [
+        ("\treturn a_speed @>@ b_speed", "a_speed", "b_speed"),
+        ("\tif value @>@ 0:", "value", "0"),
+        ("\telif x + 1 @>@ y * 2: return z", "x + 1", "y * 2"),
+        ("\twhile queue.size() @>@ 0:  # drain it", "queue.size()", "0"),
+        ("\treturn hp @>@ low  # hurt", "hp", "low"),
+        ("\tvar big := max(a, b) @>@ limits[i]", "max(a, b)", "limits[i]"),
+        ("\tshow(1, hp @>@ low, 2)", "hp", "low"),
+        ("\treturn ready and not hp @>@ low or done", "hp", "low"),
+        ("\treturn 1 if hp @>@ low else 2", "hp", "low"),
+        ("\treturn {'hurt': hp @>@ low}", "hp", "low"),
+        ("\treturn order.origin @>@ ifs.other", "order.origin", "ifs.other"),
+        ("\treturn names['a, b'] @>@ 'c: d'", "names['a, b']", "'c: d'"),
+        ("\treturn a @>@ " + "b" * 40, "a", "b" * 40),
+    ],
+)
+def test_a_comparison_survivor_names_the_two_sides_to_make_equal(
+    line: str, left: str, right: str
+) -> None:
+    assert _start_for("comparison", ">", ">=", "func f():", line) == (
+        f"Add a test where `{left}` equals `{right}`, and assert the result you expect. "
+        "That input separates `>` from `>=`. Only you know the right result."
+    )
+
+
+@pytest.mark.parametrize(
+    ("line", "left", "right"),
+    [
+        ("\treturn alive @and@ not stunned", "alive", "not stunned"),
+        ("\tif hp > 0 @and@ mode == 'fast':", "hp > 0", "mode == 'fast'"),
+        ("\tvar ok = hp <= 9 @and@ item in bag", "hp <= 9", "item in bag"),
+    ],
+)
+def test_a_boolean_survivor_names_the_two_sides_that_must_disagree(
+    line: str, left: str, right: str
+) -> None:
+    assert _start_for("boolean", "and", "or", line) == (
+        f"Add a test where exactly one of `{left}` and `{right}` is true, and assert the outcome."
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("\ta @>@ b",),  # nothing opens the expression
+        ("\treturn a @>@ b > c",),
+        ("\treturn a @>@ b && c",),
+        ("\treturn !a @>@ b",),
+        ("\treturn a @>@ b as int",),
+        ("\treturn a @>@ b + \\",),
+        ("\treturn a @>@ " + "b" * 41,),
+        ("\treturn a @>@ (b",),
+        ("\treturn a @>@ '#fff'",),
+        ("func f():", "\treturn total(", "\t\tx if a @>@ b"),
+        ("func f():", "\treturn 1 + \\", "\t\tx if a @>@ b"),
+        ("\treturn unit is not Enemy @>@ b",),  # `is not` is one operator
+        ("\treturn unit is  not Enemy @>@ b",),
+        ("\treturn a @>@ b + when",),  # `when` can be a variable's name
+        ('\treturn a @>@ """one',),  # the string runs on to the next line
+        ("\treturn a @>@ '`'",),  # a backtick would break the quoting
+        ("func f():", "\tshow(", "\t\tfunc (x): return x,", "\t\t1, a @>@ b"),
+        ("func f():", "\tshow(1,", "", "\t\tfunc g(x): return x,", "\t\t1, a @>@ b"),
+    ],
+)
+def test_a_line_that_is_hard_to_read_keeps_the_general_advice(lines: tuple[str, ...]) -> None:
+    assert _start_for("comparison", ">", ">=", *lines) == _EXPLAIN["comparison"][2]
+
+
+def test_a_cast_beside_a_boolean_keeps_the_general_advice() -> None:
+    # `as` binds looser than `and`: this is `(enabled and body) as Player`.
+    line = "\tif enabled @and@ body as Player:"
+    assert _start_for("boolean", "and", "or", line) == _EXPLAIN["boolean"][2]
+
+
+def test_is_not_beside_a_boolean_still_names_the_sides() -> None:
+    line = "\tif unit is not Enemy @and@ ready:"
+    assert "`unit is not Enemy` and `ready`" in _start_for("boolean", "and", "or", line)
+
+
+def test_a_quoted_side_is_not_split_at_a_hyphen() -> None:
+    line = "\treturn current_mode_of_the_unit == 'semi-automatic-x'"
+    mutant = _mutant("comparison", "==", "!=", line=1, col=line.index("==") + 1)
+    block = render_survivor(mutant, [line])
+    assert any("`'semi-automatic-x'`" in text for text in block)
+
+
+@pytest.mark.parametrize("line", ["\tif a @and@ b and c:", "\tif a or b @and@ c:"])
+def test_a_second_boolean_on_the_line_keeps_the_general_advice(line: str) -> None:
+    # Which sides must disagree then depends on the other operand too.
+    assert _start_for("boolean", "and", "or", line) == _EXPLAIN["boolean"][2]
+
+
+@pytest.mark.parametrize("opening", ["func f():", "static func f():"])
+def test_an_open_bracket_in_an_earlier_function_does_not_hide_the_names(opening: str) -> None:
+    # A string over several lines can hold a bracket the line-by-line reading counts.
+    lines = ("func g():", '\treturn """', "one ( two", '"""', opening, "\treturn a @>@ b")
+    assert "`a` equals `b`" in _start_for("comparison", ">", ">=", *lines)
+
+
+def test_a_comment_or_a_line_with_no_bracket_does_not_hide_the_names() -> None:
+    lines = ("func f():", "\tvar MAX = 3", "\treturn a @>@ b # not MAX")
+    assert "`a` equals `b`" in _start_for("comparison", ">", ">=", *lines)
+
+
+@pytest.mark.parametrize("call", ["run(", "run([", "run(1,", "run(1, # note"])
+def test_names_are_left_out_in_a_lambda_inside_an_open_call(call: str) -> None:
+    lines = (call, "func check(a, b):", "\treturn a @>@ b")
+    assert "`a` equals `b`" not in _start_for("comparison", ">", ">=", *lines)
+
+
+@pytest.mark.parametrize(
+    ("line", "left", "right"),
+    [
+        ("\tif MAX @>@ MIN_X:", "MAX", "MIN_X"),
+        ("\tif size(MAX, 1) @>@ size(MIN_X, 2):", "size(MAX, 1)", "size(MIN_X, 2)"),
+    ],
+)
+def test_names_in_capitals_and_calls_are_read_whole(line: str, left: str, right: str) -> None:
+    assert f"`{left}` equals `{right}`" in _start_for("comparison", ">", ">=", line)
+
+
+def test_a_bracket_in_a_docstring_does_not_hide_an_open_one() -> None:
+    # The right side runs on: `+ bonus` would follow on the next line.
+    docstring = ("func f():", '\t"""', "\t1) pick a target", '\t"""')
+    lines = (*docstring, "\treturn (", "\t\tready and hp @>@ low")
+    assert "`hp` equals" not in _start_for("comparison", ">", ">=", *lines)
+
+
+def test_names_are_left_out_when_the_lines_above_close_too_many_brackets() -> None:
+    lines = ("func f():", '\t"""', "\t1) pick a target", '\t"""', "\treturn a @>@ b")
+    assert "`a` equals" not in _start_for("comparison", ">", ">=", *lines)
+
+
+def test_names_are_left_out_when_one_side_is_empty() -> None:
+    assert _start_for("comparison", ">", ">=", "\treturn @>@ b") == _EXPLAIN["comparison"][2]
+
+
+def test_names_are_left_out_when_the_position_does_not_hold_the_operator() -> None:
+    mutant = _mutant("comparison", ">", ">=", line=1, col=3)
+    start = survivor_report_fields(mutant, ["\treturn a > b"])[1].split("\n\n")[1]
+    assert start == _EXPLAIN["comparison"][2]

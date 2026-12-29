@@ -11,24 +11,61 @@ operator. The Godot test runner is a separate concern (Slice 4).
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from functools import partial
+from importlib.metadata import version
 from itertools import pairwise
 
 from gdtoolkit.parser import parser as _gdparser
 from lark import Token, Tree
 from lark.exceptions import LarkError
 
+from gdmutant.adapters.gdscript.project_settings import isolate_user_dir, release_user_dir
 from gdmutant.engine.adapter import Adapter
 from gdmutant.engine.mutants import Mutant, MutationSite, generate
 from gdmutant.engine.operators import CATALOG, Operator, all_replacements
 from gdmutant.engine.spans import Span, text_at
 
 
+def make_grammar_cache_folder() -> None:
+    """Make the folder gdtoolkit caches its grammars in, if it is not there yet.
+
+    gdtoolkit 4.5.0 checks that this folder is missing and then creates it without ``exist_ok``, so
+    two processes starting together on a fresh machine can both see it missing, and the second to
+    create it crashes with `FileExistsError`. Making it here first, idempotently, means that
+    gdtoolkit always finds it and never reaches its own create. gdtoolkit 4.8.0 creates it with
+    ``exist_ok``, so this only does it earlier. The path is the one the parser itself
+    computed when gdtoolkit was imported (its cache root, then the gdtoolkit version), so it
+    follows wherever gdtoolkit puts its cache. That path is a private attribute, so a gdtoolkit
+    release without it (a string) gets nothing done here, never an error at import: it only brings
+    back gdtoolkit's own race. So does a relative cache root (gdtoolkit's ``""`` on a platform it
+    does not name, or ``%LOCALAPPDATA%`` left unexpanded when that variable is unset), which would
+    otherwise leave a folder in whatever directory any command ran from. A folder that cannot be
+    made is left to gdtoolkit:
+    a command that never parses is not stopped by it, and one that parses gets gdtoolkit's own
+    error, as before.
+    """
+    cache_root = getattr(_gdparser, "_cache_dirpath", None)
+    if not isinstance(cache_root, str) or not os.path.isabs(cache_root):
+        return  # elsewhere, or relative to wherever this runs: leave the folder to gdtoolkit
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.join(cache_root, version("gdtoolkit")), exist_ok=True)
+
+
+# Before anything in this process can parse: every gdmutant parse goes through this module, and
+# its worker threads share the process, so once here covers them all.
+make_grammar_cache_folder()
+
+
 def _parse(source: str) -> Tree[Token]:
     # gather_metadata attaches spans to Tree *nodes*; the token line/column positions this adapter
     # reads come from lark's lexer regardless. Kept on for any future tree-level use (harmless).
+    # is_valid_gdscript below skips it: that call only needs a yes/no on whether the source
+    # parses, and never looks at the tree it gets back.
     tree: Tree[Token] = _gdparser.parse(source, gather_metadata=True)
     return tree
 
@@ -49,8 +86,16 @@ STATEMENT_DELETION_ID = "statement-deletion"
 _IGNORE_MARKER = "# gdmutant: ignore"
 
 # ``# gdmutant: ignore`` [optional ``[op1, op2]``] [optional reason]. Bare (no brackets) suppresses
-# every operator on the line; ``[ops]`` suppresses only those; trailing text is the reason.
-_IGNORE_RE = re.compile(r"#\s*gdmutant:\s*ignore\s*(?:\[([^\]]*)\])?\s*(.*)$")
+# every operator on the line; ``[ops]`` suppresses only those; trailing text is the reason. The word
+# has to end there, or ``ignored in tests`` would suppress the line for the reason "d in tests". A
+# ``[`` that never closes is a typo too, not a reason, so it suppresses nothing.
+_IGNORE_RE = re.compile(r"#\s*gdmutant:\s*ignore(?![\w-]|\s*\[[^\]]*$)\s*(?:\[([^\]]*)\])?\s*(.*)$")
+
+# A comment that looks meant as an annotation (see `inert_ignore_comments`). With no punctuation
+# after the name it needs the whole word, or prose like ``gdmutant ignores this file`` would match.
+_IGNORE_ATTEMPT_RE = re.compile(
+    r"#\s*gdmutant(?:\s*[:;,.-]+\s*ignore|\s+ignore(?!\w))", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -109,6 +154,20 @@ def unknown_ignore_operators(
             continue
         warnings.extend((line, name) for name in sorted(directive.operators) if name not in valid)
     return warnings
+
+
+def inert_ignore_comments(source: str) -> list[int]:
+    """1-based lines whose ``gdmutant ignore`` comment suppresses nothing, so the CLI can say so:
+    one that is spelled another way (``Ignore``, no colon, ``ignore-next-line``, a ``[`` that
+    never closes), or one on a line of its own. The annotation covers its own line only, and a
+    comment line has no mutants."""
+    directives = _ignore_directives(source)
+    return [
+        i
+        for i, line in enumerate(source.split("\n"), start=1)
+        if _IGNORE_ATTEMPT_RE.search(line)
+        and (i not in directives or line.lstrip().startswith("#"))
+    ]
 
 
 def _string_format_percents(tree: Tree[Token]) -> set[tuple[int | None, int | None]]:
@@ -289,8 +348,7 @@ def _inline_properties(node: Tree[Token]) -> Iterator[tuple[Tree[Token], Tree[To
         assert isinstance(statement, Tree)  # pragma: no cover — grammar: always a class_var_stmt
         declaration = statement.children[0]
         assert isinstance(declaration, Tree)  # pragma: no cover — grammar: always a class_var_*
-        if declaration.data in _INITIALIZED_CLASS_VAR_NODES:
-            yield declaration, following  # anything else declares no initial value to skip
+        yield declaration, following
 
 
 def _dead_property_initializers(tree: Tree[Token]) -> set[tuple[int | None, int | None]]:
@@ -319,6 +377,8 @@ def _dead_property_initializers(tree: Tree[Token]) -> set[tuple[int | None, int 
     skip: set[tuple[int | None, int | None]] = set()
     for parent in tree.iter_subtrees():
         for declaration, body in _inline_properties(parent):
+            if declaration.data not in _INITIALIZED_CLASS_VAR_NODES:
+                continue  # no initial value to skip
             name = declaration.children[0]  # every `class_var_*` rule opens with the NAME token
             assert isinstance(name, Token)  # pragma: no cover — grammar: always a NAME
             (initializer,) = [
@@ -339,6 +399,51 @@ def _dead_property_initializers(tree: Tree[Token]) -> set[tuple[int | None, int 
     return skip
 
 
+#: The grammar nodes that spell a Godot node path. ``path`` holds the segments of
+#: ``$Sprite2D/Label`` (``NAME`` tokens with ``SLASH`` between them, plus a ``PERCENT`` before any
+#: unique-name segment), and ``unique_node_path`` wraps a leading ``%`` around a whole path
+#: (``%HealthBar/Bar``).
+_NODE_PATH_NODES = frozenset({"path", "unique_node_path"})
+#: The token types inside a node path whose *text* the catalog would otherwise mutate: ``/`` (which
+#: ARITHMETIC swaps for ``*``) and ``%`` (which MODULO swaps for ``*``/``/``). The ``NAME`` segments
+#: are left alone: they are ordinary identifier tokens, and a catalog that mutates identifiers
+#: should reach a node name like any other.
+_NODE_PATH_SEPARATORS = frozenset({"SLASH", "PERCENT"})
+
+
+def _node_path_separators(tree: Tree[Token]) -> set[tuple[int | None, int | None]]:
+    """Positions ``(line, column)`` of the ``/`` and ``%`` tokens that punctuate a Godot **node
+    path**, which the arithmetic and modulo operators must not mutate.
+
+    ``$Sprite2D/Label`` is not a division. Godot's ``$`` shorthand takes a slash-separated path to a
+    node, and gdtoolkit parses it into a ``path`` node whose separators are ordinary ``SLASH``
+    tokens, indistinguishable by value from a real ``/``. Selecting sites by token value alone
+    therefore mutated every one of them, and both directions that produces are wrong: the mutant is
+    not a changed program whose behavior a test could disagree with, it is a *different node*.
+
+    NF-5 cannot catch it, because the mutant parses perfectly: ``$Sprite2D*Label`` is a valid
+    multiplication of two names. So a path segment naming something that exists at runtime turns
+    into a fake kill, and one on a line no test reaches turns into a survivor pointing at a ``/``
+    that was never arithmetic. This is the same generation-time filtering the string-overload skips
+    above do, applied to the other token GDScript overloads.
+
+    The ``%`` unique-name marker (``%HealthBar``, and ``$A/%B`` mid-path) is skipped here too. It is
+    the same construct read the same way, and leaving it out would rest the whole guard on an
+    accident: ``*HealthBar`` happens not to parse, so NF-5 drops those mutants today rather than
+    anything deciding they were never modulo.
+    """
+    skip: set[tuple[int | None, int | None]] = set()
+    for node in tree.iter_subtrees():
+        if node.data not in _NODE_PATH_NODES:
+            continue
+        skip.update(
+            (child.line, child.column)
+            for child in node.children
+            if isinstance(child, Token) and child.type in _NODE_PATH_SEPARATORS
+        )
+    return skip
+
+
 def find_sites(source: str, catalog: tuple[Operator, ...] = CATALOG) -> list[MutationSite]:
     """Every token in `source` that `catalog` can mutate, located via gdtoolkit.
 
@@ -346,14 +451,17 @@ def find_sites(source: str, catalog: tuple[Operator, ...] = CATALOG) -> list[Mut
     tokens from inside string literals or comments, so this never edits within one. `catalog` is
     threaded through so site selection matches generation (a custom catalog finds its own sites).
 
-    Four syntactic exclusions drop tokens that cannot yield a meaningful mutant — each one a shape
+    Six syntactic exclusions drop tokens that cannot yield a meaningful mutant — each one a shape
     the language rules out, never a shape that merely tends to survive:
 
     * a ``%`` used as the string-format operator (`_string_format_percents`);
     * a ``+`` that is string concatenation (`_string_concatenation_pluses`);
     * a ``+=`` that appends to a string (`_string_compound_assigns`);
     * a property declaration's initializer whose stored value is unreadable
-      (`_dead_property_initializers`).
+      (`_dead_property_initializers`);
+    * a ``/`` or ``%`` punctuating a node path, which is not arithmetic at all
+      (`_node_path_separators`);
+    * a ``!`` with a word right on each side, as in ``return!ready`` (`_joins_two_words`).
 
     ``# gdmutant: ignore`` annotations are **not** filtered here: a suppressed mutant is still
     *generated*, then marked ``ignore_reason`` in `generate_mutants` so it surfaces in the report as
@@ -365,12 +473,27 @@ def find_sites(source: str, catalog: tuple[Operator, ...] = CATALOG) -> list[Mut
         | _string_concatenation_pluses(tree)
         | _string_compound_assigns(tree)
         | _dead_property_initializers(tree)
+        | _node_path_separators(tree)
     )
     return [
         MutationSite(tok.value, _span_of(tok))
         for tok in tree.scan_values(lambda v: isinstance(v, Token))
-        if all_replacements(tok.value, catalog) and (tok.line, tok.column) not in skipped
+        if all_replacements(tok.value, catalog)
+        and (tok.line, tok.column) not in skipped
+        and not _joins_two_words(tok, source)
     ]
+
+
+def _joins_two_words(tok: Token, source: str) -> bool:
+    """True for a ``!`` with a word right before and right after it, which its removal would join.
+
+    ``return!ready`` would become ``returnready``. That still parses, as a name nothing declares, so
+    the re-parse cannot reject it and Godot would refuse to load the script. ``return!(ready)`` is
+    safe, because the bracket keeps them apart."""
+    if tok.value != "!":
+        return False
+    before, after = source[: tok.start_pos][-1:], source[tok.end_pos :][:1]
+    return before.isalpha() and (after.isalnum() or after == "_")
 
 
 def _mark_ignored(mutant: Mutant, directives: dict[int, _IgnoreDirective]) -> Mutant:
@@ -389,7 +512,9 @@ def _mark_ignored(mutant: Mutant, directives: dict[int, _IgnoreDirective]) -> Mu
 # (calls, assignments, ``+=``) and ``return``s. Declarations (``func_var_stmt``) are deferred:
 # deleting one either breaks a later reference or is equivalent (unused) — both noise.
 _DELETABLE_STMT_NODES = frozenset({"expr_stmt", "return_stmt"})
-_FUNCTION_SCOPE_NODES = frozenset({"func_def", "lambda"})
+_FUNCTION_SCOPE_NODES = frozenset(
+    {"func_def", "lambda", "property_custom_getter", "property_custom_setter"}
+)
 _SCOPE_HEADER_NODES = frozenset({"func_header", "lambda_header"})
 _STATEMENT_REPLACEMENT = "pass"  # STATEMENT_DELETION_ID is declared at the top of the module
 
@@ -410,6 +535,24 @@ def _scope_requires_a_return_value(scope: Tree[Token]) -> bool:
         isinstance(c, Token) and c.type == "TYPE_HINT" and c.value != "void"
         for c in header.children
     )
+
+
+def _typed_getters(tree: Tree[Token]) -> set[int]:
+    """The ``id`` of every property ``get`` body that has to return a value.
+
+    A getter has no type of its own: Godot gives it the property's, and an inferred type
+    (``var hp := 3``) counts like a written one. So such a getter that can end without a ``return``
+    does not load. A ``set`` body returns nothing, whatever the property's type.
+    """
+    return {
+        id(accessor)
+        for parent in tree.iter_subtrees()
+        for declaration, body in _inline_properties(parent)
+        if declaration.data == "class_var_inf"
+        or any(isinstance(c, Token) and c.type == "TYPE_HINT" for c in declaration.children)
+        for accessor in body.children
+        if isinstance(accessor, Tree) and accessor.data == "property_custom_getter"
+    }
 
 
 def _scope_deletable_statements(scope: Tree[Token]) -> list[Tree[Token]]:
@@ -436,18 +579,20 @@ def _statement_deletions(path: str, source: str) -> list[Mutant]:
     """One ``pass``-replacement mutant per deletable single-line statement (FG-2.1).
 
     A ``return`` is emitted only when deleting it can't break compilation (docs/decisions/0007): the
-    enclosing function is untyped/``void``, **or** the function body's last top-level statement is a
-    *different* ``return`` (a guaranteed final return backstops the deletion, so every path still
-    returns a value). gdtoolkit has no return-path analysis, so this generation-time guard — not
-    NF-5's re-parse — is what keeps deletion mutants loadable in Godot (same pattern as
-    `_string_format_percents`). Multi-line statements are skipped (`spans.py` single-line). Mutants
-    are returned in document order.
+    enclosing function or property getter is untyped/``void``, **or** its body's last top-level
+    statement is a *different* ``return`` (a guaranteed final return backstops the deletion, so
+    every path still returns a value). gdtoolkit has no return-path analysis, so this
+    generation-time guard — not NF-5's re-parse — is what keeps deletion mutants loadable in Godot
+    (same pattern as `_string_format_percents`). Multi-line statements are skipped (`spans.py`
+    single-line). Mutants are returned in document order.
     """
     mutants: list[Mutant] = []
-    for scope in _parse(source).iter_subtrees():
+    tree = _parse(source)
+    typed_getters = _typed_getters(tree)
+    for scope in tree.iter_subtrees():
         if scope.data not in _FUNCTION_SCOPE_NODES:
             continue
-        typed = _scope_requires_a_return_value(scope)
+        typed = id(scope) in typed_getters or _scope_requires_a_return_value(scope)
         body = [
             c for c in scope.children if isinstance(c, Tree) and c.data not in _SCOPE_HEADER_NODES
         ]
@@ -487,7 +632,9 @@ def generate_mutants(
 def is_valid_gdscript(source: str) -> bool:
     """True if `source` parses as GDScript — the NF-5 gate."""
     try:
-        _parse(source)
+        # Skip metadata gathering here: this only needs to know whether the source parses, not
+        # the resulting tree, and gathering metadata costs time on every mutant.
+        _gdparser.parse(source, gather_metadata=False)
     except LarkError:
         return False
     return True
@@ -503,5 +650,16 @@ def apply_mutant(mutant: Mutant, source: str) -> tuple[str, bool]:
     return mutated, is_valid_gdscript(mutated)
 
 
-#: The GDScript `Adapter` the engine injects (NF-3) — the two callables above, bundled.
-ADAPTER = Adapter(generate_mutants=generate_mutants, apply_mutant=apply_mutant)
+#: The GDScript `Adapter` the engine injects (NF-3) — the callables above, bundled with the
+#: ``user://`` isolation a parallel run needs (`project_settings`, and the field docs on `Adapter`).
+ADAPTER = Adapter(
+    generate_mutants=generate_mutants,
+    apply_mutant=apply_mutant,
+    isolate_copy=isolate_user_dir,
+    release_copy=release_user_dir,
+)
+
+#: `ADAPTER`, but each ``--jobs`` worker keeps Godot's file log (``--godot-file-logging``).
+ADAPTER_WITH_GODOT_FILE_LOGGING = replace(
+    ADAPTER, isolate_copy=partial(isolate_user_dir, file_logging=True)
+)

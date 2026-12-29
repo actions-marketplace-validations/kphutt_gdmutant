@@ -45,7 +45,7 @@ SURVIVOR_REFERENCE: dict[str, tuple[tuple[str, str], ...]] = {
     "boolean": (
         (
             "The change",
-            "gdmutant swapped `and` ↔ `or`.",
+            "gdmutant swapped `and` ↔ `or` (or `&&` ↔ `||`).",
         ),
         (
             "Why it survived",
@@ -55,7 +55,8 @@ SURVIVOR_REFERENCE: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "How to kill it",
             "add a test where exactly one side is true and the other false, and assert the "
-            "outcome. That is the only input that distinguishes `and` from `or`.",
+            "outcome. That is the only input that distinguishes `and` from `or`. The survivor's "
+            "`start` line names the two sides when gdmutant can read them.",
         ),
         (
             "Equivalent mutant?",
@@ -71,15 +72,16 @@ SURVIVOR_REFERENCE: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "Why it survived",
             "which pair was swapped decides what your tests are missing. `>` against `>=`, or `<` "
-            "against `<=`, differ on exactly one input, when the two sides are equal, and your "
-            "tests run this line but never with equal operands. `==` against `!=` is the other "
+            "against `<=`, differ on exactly one input, when the two sides are equal, and no "
+            "test checks this line with equal operands. `==` against `!=` is the other "
             "case: those two are opposites and disagree on every input, so a survivor there "
             "means nothing your tests assert reads this comparison at all.",
         ),
         (
             "How to kill it",
             "add a test that reaches this line with two equal operands (a value compared to "
-            "itself) and assert the result you intend. Equal operands separate every swap this "
+            "itself) and assert the result you intend. The survivor's `start` line names the two "
+            "operands when gdmutant can read them. Equal operands separate every swap this "
             "operator makes, the boundary pair and the equality pair alike, so that one test "
             "kills any of them.",
         ),
@@ -137,11 +139,11 @@ SURVIVOR_REFERENCE: dict[str, tuple[tuple[str, str], ...]] = {
     "logical-not": (
         (
             "The change",
-            "gdmutant removed a `not`, inverting a condition.",
+            "gdmutant removed a `not` (or `!`), inverting a condition.",
         ),
         (
             "Why it survived",
-            "no test runs this branch with the condition both ways, so the inversion changes "
+            "no test checks this branch with the condition both ways, so the inversion changes "
             "nothing your tests observe.",
         ),
         (
@@ -182,10 +184,12 @@ SURVIVOR_REFERENCE: dict[str, tuple[tuple[str, str], ...]] = {
     "numeric": (
         (
             "The change",
-            "gdmutant changed an integer literal (e.g. `0` → `1`, bumped a bound). Only bare "
-            "decimal integers are mutated today: a float, a hex literal or a digit-separated form "
-            "(`0.5`, `0xFF`, `1_000`) produces no mutant, so a bound written one of those ways is "
-            "not covered by this operator.",
+            "gdmutant changed a number by one unit of its last written digit (e.g. `0` → `1`, "
+            "`0.5` → `0.6`, `0xFF` → `0x100`, bumped a bound). Every literal form is covered: "
+            "integers, floats, hex, binary, and separated forms like `1_000`. A float moves by one "
+            "unit of the precision you wrote rather than by a whole `1.0`, so the mutant is the "
+            "off-by-a-bit value the constant plausibly has, not one any test would reject on "
+            "sight.",
         ),
         (
             "Why it survived",

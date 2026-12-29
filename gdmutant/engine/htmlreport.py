@@ -49,15 +49,25 @@ import html
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any
 
-from gdmutant.engine.explain import DOC_BASE_URL, _display_col, context_section
+from gdmutant.engine.explain import (
+    DOC_BASE_URL,
+    _display_col,
+    _enclosing_func,
+    context_section,
+)
+from gdmutant.engine.paths import resolved
 from gdmutant.engine.survivor_reference import SURVIVOR_REFERENCE
 
 #: Statuses that count as *caught* — the same set `MutationRun.detected` counts (a mutation that
 #: hung the suite was observably caught, so a timeout is a kill).
 _DETECTED = frozenset({"Killed", "Timeout"})
+#: The status a mutant no test reaches gets (coverage analysis only). Undetected, like `Survived`,
+#: so it is in the score's denominator exactly as `MutationRun.mutation_score` puts it there.
+_NO_COVERAGE = "NoCoverage"
+#: The statuses whose `description` and `statusReason` are the gap/risk/start narrative.
+_NARRATED = frozenset({"Survived", _NO_COVERAGE})
 
 #: Schema status -> (tag word, colour class, the outcome phrase shown beside the change).
 #: Every claim the page makes about a mutant is a finished string built **here**, from the run's
@@ -67,20 +77,27 @@ _OUTCOME: dict[str, tuple[str, str, str]] = {
     "Killed": ("caught", "kd", "a test failed"),
     "Timeout": ("caught", "kd", "the suite timed out, which counts as caught"),
     "Ignored": ("ignored", "ot", "suppressed by an ignore annotation, so it never ran"),
-    "CompileError": ("invalid", "ot", "it did not parse, so it never ran"),
+    "CompileError": ("invalid", "ot", "it did not parse or compile, so no test ran it"),
     "RuntimeError": ("error", "ot", "the run errored"),
+    # Actionable like a survivor, so the same colour and the same default filter, but its own tag
+    # word: "no test reaches this line" calls for a different fix than "no test checks it".
+    _NO_COVERAGE: ("no coverage", "sv", "no test reaches this line, so none could fail"),
 }
+#: The phrase for a timeout that carries a reason: it was stopped for its memory, not its time.
+_OVER_MEMORY = "stopped for using too much memory, which counts as caught"
 
-#: The rare statuses, surfaced in the header only when non-zero. ``NoCoverage`` (never emitted) and
-#: ``Undetected`` (identical to ``Survived`` here) are omitted entirely.
+#: The rare statuses, surfaced in the header only when non-zero. ``Undetected`` (identical to
+#: ``Survived`` here) is omitted entirely. ``NoCoverage`` only appears with coverage analysis on,
+#: and gets its own count, so a reader can reach the lines no test runs in one click.
 #:
 #: Each header count is also a filter: the reader can click "204 runtime errors" and land on the
 #: mutants behind it. Those three numbers are not one thing, and the page must not let them read as
-#: one. A *timeout* is a kill and only ever a performance signal, a *compile error* is the re-parse
-#: guard working and the mutant never ran, but a *runtime error* is a mutant that was valid, did
-#: run, and whose harness then fell over. That last one measured nothing, so a big count there is a
-#: blind spot in the score, and it is the one a reader most needs to be able to reach.
+#: one. A *timeout* is a kill and only ever a performance signal, a *compile error* is a mutant
+#: that did not parse or compile, so no test ran it, but a *runtime error* is a mutant that was
+#: valid, did run, and whose harness then fell over. That last one measured nothing, so a big count
+#: there is a blind spot in the score, and it is the one a reader most needs to be able to reach.
 _RARE: tuple[tuple[str, str], ...] = (
+    ("no coverage", _NO_COVERAGE),
     ("timeout", "Timeout"),
     ("ignored", "Ignored"),
     ("compile errors", "CompileError"),
@@ -224,6 +241,15 @@ class FileView:
     survived: int
     total: int
     score: float | None
+    #: Mutants no test reaches. Counted apart from `survived`, and scored like it.
+    no_coverage: int
+    #: `survived + no_coverage`: everything this file still needs a test for. The file index sorts
+    #: and displays this, not `survived` alone, because a mutant no test reaches is just as
+    #: unfinished as one a test ran and missed, and `score`'s own denominator already treats them
+    #: the same way. A file whose only gaps are no-coverage mutants must not sort, or read, as if it
+    #: had none. Which of the two a given finding is stays visible in the legend and the detail
+    #: card, where the distinction is worth making; the index only has to say where to start.
+    undetected: int
 
 
 @dataclass
@@ -241,6 +267,8 @@ class ReportView:
     #: ``(label, count, status)`` per non-zero rare status. The status rides along because the
     #: header renders each count as a filter button that has to name what it filters on.
     rare: list[tuple[str, int, str]]
+    #: Mutants no test reaches, across the report. Scored like `survived` (see `_score`).
+    no_coverage: int
 
 
 def change_note(operator_id: str, original: str, replacement: str) -> str:
@@ -264,20 +292,6 @@ def _adjust_col(line: str, column: int) -> int:
     different columns.
     """
     return _display_col(line[: column - 1]) + 1
-
-
-def _enclosing_func(lines: list[str], line_no: int) -> str:
-    """The name of the ``func`` enclosing 1-based `line_no`, or ``""``.
-
-    Kept as its own scan rather than reusing `explain._enclosing_func`: that one reads the *raw*
-    source lines, while the view holds tab-expanded copies, and it returns ``None`` where the view
-    wants a plain empty string.
-    """
-    for i in range(min(line_no, len(lines)) - 1, -1, -1):
-        match = re.match(r"\s*(?:static\s+)?func\s+(\w+)", lines[i])
-        if match:
-            return match.group(1)
-    return ""
 
 
 def _narrative(mutant: dict[str, Any]) -> tuple[str, str, str]:
@@ -342,7 +356,7 @@ def _findings(
                 col=col,
                 colEnd=col_end,
                 op=operator,
-                func=_enclosing_func(lines, line_no),
+                func=_enclosing_func(lines, line_no) or "",
                 # The *raw* lines and the report's own (raw) start column, so the shared rule
                 # sees exactly what the console saw — the tab-expanded copies the page draws would
                 # shift every column past a tab.
@@ -357,6 +371,8 @@ def _findings(
         if status in _RARE_STATUSES and status not in finding.rare:
             finding.rare.append(status)
         tag, cls, outcome = _OUTCOME.get(status, (status.lower(), "ot", status))
+        if status == "Timeout" and mutant.get("statusReason"):
+            outcome = _OVER_MEMORY
         finding.angles.append(
             Angle(
                 change=change_note(operator, original, str(mutant.get("replacement", ""))),
@@ -369,8 +385,10 @@ def _findings(
         # angle, since only survivors carry it. Taking it from the first angle unconditionally lost
         # the copy whenever a killed mutant happened to be grouped ahead of a surviving one on the
         # same token (`0 -> 1` killed, `0 -> -1` survived), leaving a finding tagged SURVIVED with
-        # nothing to say.
-        if not finding.gap:
+        # nothing to say. Other statuses can carry a `statusReason` that is not a narrative: an
+        # ignored mutant's reason, why an invalid mutant never ran, why an errored one's run
+        # failed, or that a timeout was stopped for its memory.
+        if not finding.gap and status in _NARRATED:
             finding.gap, finding.risk, finding.start = _narrative(mutant)
     for finding in findings:
         classes = {a.cls for a in finding.angles}
@@ -381,10 +399,10 @@ def _findings(
     return findings
 
 
-def _score(detected: int, survived: int) -> float | None:
-    """``detected / (detected + survived)`` as a percentage, or ``None`` with nothing killable —
-    the same formula (and the same ``None``) as `MutationRun.mutation_score`."""
-    scored = detected + survived
+def _score(detected: int, survived: int, no_coverage: int) -> float | None:
+    """``detected / (detected + survived + no_coverage)`` as a percentage, or ``None`` with nothing
+    killable: the same formula (and the same ``None``) as `MutationRun.mutation_score`."""
+    scored = detected + survived + no_coverage
     return round(100 * detected / scored, 1) if scored else None
 
 
@@ -416,7 +434,7 @@ def _display_path(path: str, project_dir: str | None) -> str:
     """
     if project_dir is not None:
         try:
-            return Path(path).resolve().relative_to(Path(project_dir).resolve()).as_posix()
+            return resolved(path).relative_to(resolved(project_dir)).as_posix()
         except ValueError:
             pass
     return path.replace("\\", "/")
@@ -440,6 +458,7 @@ def report_view(report: dict[str, Any], project_dir: str | None = None) -> Repor
             counts[status] = counts.get(status, 0) + 1
         detected = sum(v for k, v in per_file.items() if k in _DETECTED)
         survived = per_file.get("Survived", 0)
+        no_coverage = per_file.get(_NO_COVERAGE, 0)
         ops: dict[str, int] = {}
         for finding in findings:
             ops[finding.op] = ops.get(finding.op, 0) + 1
@@ -453,13 +472,18 @@ def report_view(report: dict[str, Any], project_dir: str | None = None) -> Repor
                 detected=detected,
                 survived=survived,
                 total=len(mutants),
-                score=_score(detected, survived),
+                score=_score(detected, survived, no_coverage),
+                no_coverage=no_coverage,
+                undetected=survived + no_coverage,
             )
         )
-    # Most actionable first: the file with the most survivors is where the reader should start.
-    files.sort(key=lambda f: (-f.survived, f.path))
+    # Most actionable first: the file with the most undetected mutants is where the reader should
+    # start. Undetected, not survived alone, for the same reason `FileView.undetected` exists: a
+    # mutant no test reaches is unfinished work too.
+    files.sort(key=lambda f: (-f.undetected, f.path))
     detected = sum(v for k, v in counts.items() if k in _DETECTED)
     survived = counts.get("Survived", 0)
+    no_coverage = counts.get(_NO_COVERAGE, 0)
     present = {f.ref for file in files for f in file.findings}
     return ReportView(
         files=files,
@@ -472,8 +496,9 @@ def report_view(report: dict[str, Any], project_dir: str | None = None) -> Repor
         detected=detected,
         survived=survived,
         total=sum(file.total for file in files),
-        score=_score(detected, survived),
+        score=_score(detected, survived, no_coverage),
         rare=[(label, counts[status], status) for label, status in _RARE if counts.get(status)],
+        no_coverage=no_coverage,
     )
 
 
@@ -696,19 +721,21 @@ code,pre,.code,.mono{font-family:var(--mono)}
 .mark.on{background:var(--accent-soft);box-shadow:0 0 0 2px var(--accent)}
 
 /* The caret row: a triangle that pops out under the exact token, the HTML echo of the `^` the
-   console prints. Explicit height: both cells hold only absolutely-positioned children, so without
-   it the grid row collapses to 0 and the triangle lands on the next line of code. */
+   console prints. Explicit height: the triangle and its label are absolutely positioned, so without
+   it the row has no room for a second change, and collapses to 0 when the token starts the line. */
 .caret-row{display:grid;grid-template-columns:52px 1fr;font-family:var(--mono);font-size:13px;
   line-height:20px;background:var(--accent-soft)}
 .caret-row .ln{border-right:1px solid var(--border)}
 .caret-row .car{position:relative;padding-left:12px;white-space:pre;color:var(--accent)}
+/* The code before the token, drawn but not shown: it sets how far right the two spans sit. */
+.caret-row .lead{visibility:hidden}
 /* No margin offset: the triangle glyph is centred inside its own 1ch advance, so putting its left
    edge on the character cell's left edge already centres it under the token. */
 .caret-row .tri{position:absolute;top:-1px;font-size:13px;line-height:20px}
-/* MUST stay at the code's 13px: `left` is in `ch`, and `ch` resolves against the element's OWN
-   font-size. At 11.5px its `ch` is narrower than the code grid's, so the text crept left by an
-   amount that grew with the column. The smaller text lives in a nested span instead. */
-.caret-row .say{position:absolute;top:0;font-size:13px;color:var(--text-muted);white-space:nowrap}
+/* The margin is the gap after the triangle. MUST stay at the code's 13px, because `ch` resolves
+   against the element's OWN font-size. The smaller text lives in a nested span instead. */
+.caret-row .say{position:absolute;top:0;margin-left:2ch;font-size:13px;
+  color:var(--text-muted);white-space:nowrap}
 .caret-row .say i{font-style:normal;font-size:11.5px;line-height:20px;display:inline-block}
 .caret-row .say em{font-style:normal;color:var(--text-muted);letter-spacing:.06em;font-size:11px}
 .row.active{background:var(--accent-soft)}
@@ -771,10 +798,12 @@ const SEARCH_FROM = 8;
 
 let cur = 0, sel = null, filter = 'survived', op = 'all', refOpen = null, query = '';
 let view = MULTI ? 'index' : 'file';
-// The file index's order. The default is the generator's own, most survivors first, and it stays
-// the default deliberately: it is the only order that answers "where do I start". Score would be
-// worse, because 1 survivor in 5 mutants and 100 in 500 both read 80%.
-let sortBy = 'survived', sortDesc = true;
+// The file index's order. The default is the generator's own, most undetected mutants first, and
+// it stays the default deliberately: it is the only order that answers "where do I start". A
+// mutant no test reaches is just as unfinished as one a test ran and missed, so the two are summed
+// here rather than picked apart (the legend and the detail card still say which is which). Score
+// would be worse either way, because 1 survivor in 5 mutants and 100 in 500 both read 80%.
+let sortBy = 'undetected', sortDesc = true;
 // What the source pane currently has painted. The pane is rebuilt only when this changes:
 // selection moves repaint nothing but the few nodes that actually differ.
 let painted = null;
@@ -782,6 +811,13 @@ let caretEl = null, hostEl = null;
 
 const file = () => D.files[cur];
 const isSv = f => f.cls === 'sv';
+// The "survived" filter's own question: does this finding hold a mutant a test actually ran and
+// failed to catch? `isSv` alone is not that question. NoCoverage angles share the red `cls` (see
+// the legend, which has to name the two apart for the same reason), so filtering on `cls` handed a
+// reader who asked for survivors mutants no test ever ran. Checked on the ANGLES, not on `f.tag`,
+// because `f.tag` collapses to "mixed" the moment a finding also holds a caught or unscored angle,
+// which must not hide a real survivor sitting alongside one.
+const isTrueSurvivor = f => f.angles.some(a => a.cls === 'sv' && a.tag === 'survived');
 
 // ---- stable finding identity -----------------------------------------------------------------
 //
@@ -800,7 +836,7 @@ const RARE = 'rare:';
 function matches(f){
   const ok = filter === 'all' ? true
     : filter.indexOf(RARE) === 0 ? f.rare.indexOf(filter.slice(RARE.length)) >= 0
-    : filter === 'survived' ? isSv(f)
+    : filter === 'survived' ? isTrueSurvivor(f)
     : f.cls === 'kd';
   return ok && (op === 'all' || f.op === op);
 }
@@ -1018,7 +1054,10 @@ function onClick(e){
 const COLS = [
   ['score', 'score', f => (f.score === null ? -1 : f.score)],
   ['file', 'file', f => f.path],
-  ['survived', 'survived', f => f.survived],
+  // `undetected`, not `survived`: this column and the fn.sv cell it heads both show survivors
+  // AND mutants no test reaches added together, so the sort key has to be the same sum or a file
+  // could visibly disagree with its own row.
+  ['undetected', 'undetected', f => f.undetected],
   ['caught', 'caught', f => f.detected],
   ['mutants', 'mutants', f => f.total],
 ];
@@ -1048,7 +1087,7 @@ function paintFiles(){
       <span class="fsc">${f.score === null ? '&ndash;'
         : f.score + '<span style="font-size:14px">%</span>'}</span>
       <span class="fpath">${esc(f.path)}</span>
-      <span class="fn sv">${f.survived}</span>
+      <span class="fn sv">${f.undetected}</span>
       <span class="fn kd">${f.detected}</span>
       <span class="fn">${f.total}</span>
     </button>`).join('');
@@ -1067,7 +1106,7 @@ function renderIndex(){
   const box = D.files.length >= SEARCH_FROM
     ? `<input id="q" class="qbox" type="search" placeholder="filter files…"
          aria-label="Filter files by path">` : '';
-  $('#body').innerHTML = `<p class="note">Most survivors first: that is where to start.
+  $('#body').innerHTML = `<p class="note">Most undetected mutants first: that is where to start.
       Choose a file to work through its findings, or click a column heading to re-sort.</p>
     ${box}<div class="files" id="filelist"></div>`;
   const input = $('#q');
@@ -1106,7 +1145,7 @@ let seen = {};
 function paintSource(){
   const f = file();
   const vis = new Set(shown().map(x => x.fid));
-  seen = { unscored: {} };
+  seen = { unscored: {}, undetected: {} };
   let out = '';
   f.lines.forEach((text, i) => {
     const n = i + 1;
@@ -1123,10 +1162,14 @@ function paintSource(){
     });
     groups.sort((x, y) => x.a - y.a);
 
+    // The columns count whole characters, as Python does. A plain `text.slice` counts an emoji as
+    // two, so every mark after one on its line would sit too far left.
+    const chars = Array.from(text);
+    const cut = (from, to) => esc(chars.slice(from, to).join(''));
     let body = '', pos = 0;
     groups.forEach(g => {
       if (g.a < pos) return;                      // pathological overlap: skip, never corrupt text
-      body += esc(text.slice(pos, g.a));
+      body += cut(pos, g.a);
       const cls = g.fs.some(isSv) ? 'sv' : (g.fs.every(x => x.cls === 'kd') ? 'kd' : 'ot');
       const tip = g.fs.map(x => x.op + ': '
         + x.angles.map(a => a.change + ' (' + a.tag + ')').join(', ')).join(' | ');
@@ -1141,14 +1184,22 @@ function paintSource(){
       if (cls === 'ot') {
         g.fs.forEach(x => x.angles.forEach(a => { if (a.cls === 'ot') seen.unscored[a.tag] = 1; }));
       }
+      // The red swatch holds two states the same way: a survivor and a mutant no test reaches share
+      // the colour (both are undetected, both need a test) but not the caption, since "no test
+      // caught it" is false of a line no test even ran. Collected from the angles, like the grey.
+      if (cls === 'sv') {
+        g.fs.forEach(x => x.angles.forEach(a => {
+          if (a.cls === 'sv') seen.undetected[a.tag] = 1;
+        }));
+      }
       // A real <button>, so every finding is reachable by Tab and actionable by Enter/Space.
       body += `<button type="button" class="mark ${cls}${g.fs.length > 1 ? ' multi' : ''}"`
            +  ` data-ids="${g.fs.map(x => x.fid).join(',')}" data-n="${g.fs.length}"`
            +  ` aria-pressed="false" title="${esc(tip)}${esc(many)}">`
-           +  (esc(text.slice(g.a, g.b)) || '&nbsp;') + `</button>`;
+           +  (cut(g.a, g.b) || '&nbsp;') + `</button>`;
       pos = g.b;
     });
-    body += esc(text.slice(pos));
+    body += cut(pos);
 
     out += `<div class="row" data-line="${n}">`
         +  `<div class="ln${here.length ? ' hit' : ''}">${n}</div>`
@@ -1164,8 +1215,8 @@ function paintSource(){
 // used to call all three "never run", which is wrong for the third:
 //   * ignored: a `# gdmutant: ignore` annotation suppresses it. Generated for the report, never
 //     run at all (no validity check, no suite run), excluded from the score.
-//   * invalid: the mutation did not survive the re-parse guard, so it was discarded before any
-//     test ran. Also never run.
+//   * invalid: the mutation failed the re-parse guard, or the test run's output said the mutated
+//     file did not compile, so no test ran it. The mutated code never ran.
 //   * error: the runner FAILED WHILE EXECUTING IT (a Godot crash, say). This one was run, or at
 //     least attempted; calling it "never run" states the opposite of what happened.
 // (Definitions taken from `Verdict` in `gdmutant/engine/loop.py`, which is where they are decided.)
@@ -1173,10 +1224,16 @@ function paintSource(){
 // entry names exactly the ones this pane contains.
 const UNSCORED = {
   ignored: 'ignored: a <code># gdmutant: ignore</code> annotation, so it never ran',
-  invalid: 'invalid: the mutation did not parse, so it never ran',
+  invalid: 'invalid: the mutation did not parse or compile, so no test ran it',
   error: 'errored: the runner failed while running it',
 };
 const UNSCORED_ORDER = ['ignored', 'invalid', 'error'];
+// The two red states, keyed by their tag word exactly as `_OUTCOME` in htmlreport.py sets it.
+const UNDETECTED = {
+  survived: 'survived: no test caught it',
+  'no coverage': 'no coverage: no test runs this line',
+};
+const UNDETECTED_ORDER = ['survived', 'no coverage'];
 
 // Built from the marks just drawn, never from the full palette. An entry for a colour this report
 // does not contain teaches a reader a shade they will never see and cannot recognise, and on the
@@ -1186,7 +1243,8 @@ const UNSCORED_ORDER = ['ignored', 'invalid', 'error'];
 function paintLegend(){
   const bits = [];
   const row = (cls, text) => `<span><span class="sw ${cls}">&nbsp;&nbsp;</span>${text}</span>`;
-  if (seen.sv) bits.push(row('sv', 'survived: no test caught it'));
+  const red = UNDETECTED_ORDER.filter(k => seen.undetected[k]);
+  if (red.length) bits.push(row('sv', red.map(k => UNDETECTED[k]).join(' &middot; ')));
   if (seen.kd) bits.push(row('kd', 'caught by a test'));
   const un = UNSCORED_ORDER.filter(k => seen.unscored[k]);
   if (un.length) bits.push(row('ot', un.map(k => UNSCORED[k]).join(' &middot; ')));
@@ -1232,14 +1290,15 @@ function paintSelection(){
     // whose angles disagree shows that here rather than flattening it.
     const lines = sel.angles.map(a =>
       `${esc(a.change)} &middot; <em>${esc(a.tag)}</em>`).join('<br>');
+    const lead = Array.from(file().lines[sel.line - 1]).slice(0, sel.col - 1).join('');
     caretEl = document.createElement('div');
     caretEl.className = 'caret-row';
     caretEl.style.height = (sel.angles.length * 20) + 'px';
     caretEl.innerHTML = `<div class="ln"></div><div class="car">`
-      + `<span class="tri" style="left:calc(12px + ${sel.col - 1}ch)">&#9650;</span>`
-      // Anchored to the token's START, the same origin as the triangle, so the gap between them
-      // is a constant 2ch. Anchoring to `colEnd` made the gap grow with token length.
-      + `<span class="say" style="left:calc(12px + ${sel.col + 1}ch)"><i>${lines}</i></span>`
+      // The hidden text before the token puts both spans at the token's START. Counting columns in
+      // `ch` put them too far left after an emoji, which is drawn wider than one column.
+      + `<span class="lead">${esc(lead)}</span><span class="tri">&#9650;</span>`
+      + `<span class="say"><i>${lines}</i></span>`
       + `</div>`;
     row.after(caretEl);
     if (NARROW.matches) {
@@ -1493,6 +1552,18 @@ def _head_stats(view: ReportView) -> str:
     )
 
 
+def _left_out_tests(report: dict[str, Any]) -> str:
+    """The tests ``--allow-failing-tests`` left out, as a list that opens, or nothing."""
+    tests = report.get("config", {}).get("knownFailingTests", [])
+    if not tests:
+        return ""
+    items = "".join(f"<li>{html.escape(' :: '.join(triple))}</li>" for triple in tests)
+    return (
+        f"<details><summary>Known failing tests ({len(tests)}): left out of every verdict"
+        f"</summary><ul>{items}</ul></details>"
+    )
+
+
 def render_html(report: dict[str, Any], project_dir: str | None = None) -> str:
     """Render `report` (a ``mutation-testing-elements`` dict) as the self-contained HTML page.
 
@@ -1505,7 +1576,10 @@ def render_html(report: dict[str, Any], project_dir: str | None = None) -> str:
     caption = (
         "no mutants could be scored"
         if view.score is None
-        else f"mutation score &middot; {view.detected} of {view.detected + view.survived} caught"
+        else (
+            f"mutation score &middot; {view.detected} of "
+            f"{view.detected + view.survived + view.no_coverage} caught"
+        )
     )
     script = _JS.replace("DATA_JSON", _escape_for_script(json.dumps(asdict(view))))
     # indent=2 (not the view model above): this is the block the download button hands back
@@ -1533,6 +1607,7 @@ def render_html(report: dict[str, Any], project_dir: str | None = None) -> str:
         aria-label="Toggle light / dark">&#9680;</button>
     </div>
   </div>
+  {_left_out_tests(report)}
   <div class="head" id="head">
     <div class="score">{score}{pct}<span class="cap">{caption}</span></div>
     {_head_stats(view)}

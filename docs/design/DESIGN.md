@@ -14,8 +14,10 @@ requirements), and the *shape* of the code that delivers it. Product rationale i
 Scope note: this document covers v0.1, the deterministic operator core + the GDScript adapter, run
 against a bundled fixture. Some work the plan first deferred has since shipped (the HTML report,
 the `--since` incremental/diff-scoped mode, and `--jobs` parallel evaluation). §5 marks what landed.
-Work still deferred (coverage-gated mutant selection, the LLM-semantic mode, further language
-adapters) is named in §5, not designed here.
+Coverage-gated mutant selection is designed in
+[ADR-0017](../decisions/0017-markers-for-no-coverage-and-test-selection.md) and is being built in
+steps. Work still deferred (the LLM-semantic mode, further language adapters) is named in §5, not
+designed here.
 
 ---
 
@@ -48,7 +50,7 @@ reports survivors, the mutants no test killed. Three goals shape every decision 
 
 ### FG-2: Operator catalog (language-neutral)
 - FG-2.1: The catalog shall include, at minimum:
-  - boolean (`and`↔`or`)
+  - boolean (`and`↔`or`, `&&`↔`||`)
   - comparison (`>`↔`>=`, `<`↔`<=`, `==`↔`!=`)
   - arithmetic (`+`↔`-`, `*`↔`/`)
   - constant (e.g. `true`↔`false`, bump an int literal)
@@ -59,8 +61,9 @@ reports survivors, the mutants no test killed. Three goals shape every decision 
   safe to delete needs the language's own rules, so it lives in the GDScript adapter
   ([ADR-0007](../decisions/0007-statement-deletion-with-a-return-path-guard.md)). It refuses to delete
   a typed function's return unless a later return still guarantees a value, because Godot rejects a
-  typed function that can fall off its end. That is a real dent in G-3: a second language adapter has
-  to reimplement statement deletion rather than inherit it.
+  typed function that can fall off its end. A typed property's getter gets the same guard.
+  That is a real dent in G-3: a second language adapter has to reimplement statement deletion rather
+  than inherit it.
 - FG-2.2: An operator declares *what* it matches and *how* it rewrites, with no language specifics. The
   adapter maps operators onto a concrete language's AST nodes.
 
@@ -80,41 +83,63 @@ reports survivors, the mutants no test killed. Three goals shape every decision 
   measured live at n>1 rather than assumed. ADR-0011 has the per-adapter mechanism, the live
   measurements, and the correction history.
 
-  The seam is three protocols: `Runner` (required: run the suite once, report the aggregate
+  The seam is five protocols: `Runner` (required: run the suite once, report the aggregate
   result), `Preparable` (optional: a slow one-time setup the engine times outside the baseline, so
   it never inflates the per-mutant timeout, since both Godot runners need it for their
-  cold-checkout import scan), and `RunWarning` (optional: one run-level warning that never changes
-  the score or exit code). The engine tests for `Preparable` by type, but `RunWarning` is tested for
-  by the CLI instead, since printing a warning is a CLI job, not an engine one. Neither test names
-  what the setup or the warning actually is, so both stay language-neutral (NF-3). Per-adapter
-  mechanism and live measurements: ADR-0011 (`RunWarning` itself is not documented there).
+  cold-checkout import scan), `RunWarning` (optional: one run-level warning that never changes
+  the score or exit code), `MemoryLimited` (optional: a memory limit for each mutant's run,
+  [ADR-0033](../decisions/0033-stop-a-mutant-that-uses-too-much-memory.md)), and `MarkerRunnable` (optional: the coverage marker run of
+  ADR-0017, which all three shipped runners implement, and without which the engine refuses
+  `--coverage-analysis` rather than run without markers). The engine tests for `Preparable`,
+  `MemoryLimited` and `MarkerRunnable` by type, but `RunWarning` is tested for by the CLI instead, since printing a
+  warning is a CLI job, not an engine one. None of the tests names what the setup, the warning, the
+  limit or the markers actually are, so all stay language-neutral (NF-3). Per-adapter mechanism and live
+  measurements: ADR-0011 (`RunWarning` itself is not documented there).
 - FG-3.3: The original (unmutated) suite must pass first, and must actually have run tests. If it
   fails, or if it reports zero tests, the run aborts with a clear error: a suite nobody ran reads as a
   pass, and every mutant then comes back survived with no error anywhere in the run. This check lives
   in the engine, not an adapter, because "the baseline ran nothing" is a property of a result, not of
   a language or a framework, and it has to hold for every runner (NF-3). A mutant run that reports
-  zero tests without failing is tallied as an error for the same reason, never as a survivor. The one
-  runner outside the check's reach is the exit-code command runner, which has no test count to read,
-  so a harness used with it must exit non-zero when it discovers no tests
+  zero tests without failing is tallied as an error for the same reason, never as a survivor. The run
+  also aborts when the original suite skipped every test, unless a skipped test made an assertion
+  first. Only the original suite is judged this way: a mutant run that skips every test is a survivor,
+  because no test caught the mutant. The one runner outside these checks is the exit-code command
+  runner, which has no test count to read, so a harness used with it must exit non-zero when it
+  discovers no tests
   ([ADR-0011](../decisions/0011-runner-agnostic-adapter-seam.md)).
+  One opt-in exception: with `--allow-failing-tests`, a GdUnit4 or GUT run goes on past a baseline
+  whose failing tests it can name, and counts a kill only when a test that passed at baseline fails
+  ([ADR-0032](../decisions/0032-running-against-a-baseline-with-known-failing-tests.md)).
 
 ### FG-4: Verdict tally
 - FG-4.1: Each mutant is classified as one of:
   - killed (a test failed)
   - survived (all tests passed)
-  - timeout (the mutation hung the suite, a detection counted as killed, Stryker's `Timeout` status)
+  - timeout (the mutation hung the suite or used too much memory, a detection counted as killed, the
+    schema's `Timeout` status)
   - ignored (a `# gdmutant: ignore` annotation suppresses it, so it is generated for the report but
-    never run, Stryker's `Ignored` status, see
+    never run, the schema's `Ignored` status, see
     [ADR-0004](../decisions/0004-equivalent-mutant-ignore-annotation.md) and
     [ADR-0006](../decisions/0006-operator-scoped-ignore-and-ignored-status.md))
-  - invalid (the mutant didn't parse, per NF-5)
+  - invalid (the mutant didn't parse, per NF-5, or, under GdUnit4 and GUT, Godot's output said
+    its file did not compile)
   - error (the runner failed to execute it, e.g. a crash)
+  - no coverage (only with `--coverage-analysis all` or `per-file`: a marker run showed no test reaches the
+    mutant's statement, so it is decided without running the suite, the schema's `NoCoverage` status,
+    see [ADR-0017](../decisions/0017-markers-for-no-coverage-and-test-selection.md))
 
-  Ignored, invalid and error mutants are excluded from the score. There is no separate no-coverage
-  verdict: v0.1 gathers no coverage data, so a mutant on a line no test exercises is classified
-  *survived*, which is where no-coverage folds until coverage-gated selection exists.
+  Ignored, invalid and error mutants are excluded from the score. With coverage analysis off (the
+  default), gdmutant gathers no coverage data, so a mutant on a line no test exercises is
+  classified *survived*. The marker run behind *no coverage* must be clean or the run stops.
+  When failing tests are the only problem, the run goes on and reports no mutant as *no coverage*. A
+  few *no coverage* mutants are run against the whole suite on every run as a self-check. Under
+  `per-file` a mutant some test does reach runs only the test files that reach it, and the
+  self-check covers those too: a sample of them runs against the whole suite as well, and the two
+  verdicts must match.
 - FG-4.2: The system shall compute the mutation score = (killed + timeout) /
-  (killed + timeout + survived), and totals. Timeouts count as detected (Stryker convention).
+  (killed + timeout + survived + no coverage), and totals. Timeouts count as detected, and no
+  coverage counts as undetected (both conventions the schema's tools follow), so turning coverage analysis on never
+  moves the score.
 
 ### FG-5: Reporting
 - FG-5.1: The system shall emit a report in the
@@ -129,6 +154,37 @@ reports survivors, the mutants no test killed. Three goals shape every decision 
 - FG-6.2: It exits non-zero on operational failure (e.g. FG-3.3 abort), not on surviving mutants.
   Survivors are report output, not a pass/fail gate: mutation results are advisory (report-mode),
   complementary to coverage. A project decides what to do with them.
+- FG-6.3: `--shard k/n` runs the k-th of n slices of a run's mutants, so n machines can split one
+  run with nothing passed between them. Every mutant gets an id (its file relative to the project,
+  its span, its operator and what it changes), the ids are sorted, and the mutant in position i goes
+  to shard i mod n + 1. The slicing is the last filter: it sees what `--since`, the ignore pragmas
+  and the operator catalog left, so each mutant is in exactly one slice and slice sizes differ by at
+  most one. Nothing a machine decides (a coverage verdict, a time) is in the id, and files are named
+  relative to the project, which is what lets the machines agree. A source outside the project would
+  be named by its full path on one machine, so `--shard` refuses it, as `--jobs` above 1 does. A
+  slice is a run of its own: it runs its own baseline (and its own coverage analysis), exits as any
+  run does, and writes a report and a score that cover only its mutants, and the summary says so. A
+  `--resume` journal belongs to one slice. The slices' counts add up to the whole run's; their
+  scores do not average, and `gdmutant merge-reports` (FG-6.5) merges their reports instead.
+  Balancing slices by time waits on per-mutant times.
+- FG-6.4: `--save-baseline FILE` runs the baseline, and with coverage analysis on the marker runs,
+  once over every mutant of a run, saves what they found, and runs no mutant. `--load-baseline FILE`
+  hands the coverage map to a `--shard` slice, which then runs no marker run, so n machines pay for
+  them once. The slice still runs its own baseline, which must pass (FG-3.3) and run as many tests
+  as the saved one. A slice that loads the file gives the verdicts of one that ran the marker runs.
+  The file is refused when its gdmutant version, sources, any other project script (tests
+  included), a verdict setting or the Godot version differs from the run loading it, the same checks as a `--resume`
+  journal, and when its map lacks one of the slice's mutants
+  ([ADR-0029](../decisions/0029-one-saved-baseline-for-every-slice.md)).
+- FG-6.5: `gdmutant merge-reports` merges the n `--shard` slices' JSON reports into exactly the
+  report an unsharded run of the same mutants writes, key for key, and prints the whole run's
+  score. A slice's report carries what the merge needs in the schema's free-form top-level `config`
+  object (its gdmutant version, `k/n`, the whole run's mutant count and its verdict settings, less
+  the Godot version, which `--load-baseline` already holds each slice to), and
+  gives each mutant the id the whole run gives it. The merge refuses (exit 2, every problem named,
+  nothing written) a set that is not every k of one n exactly once, mixes versions, sources or
+  settings, puts a mutant in two slices or leaves one out
+  ([ADR-0030](../decisions/0030-merging-the-slices-reports.md)).
 
 ---
 
@@ -139,9 +195,10 @@ reports survivors, the mutants no test killed. Three goals shape every decision 
   LLM-semantic mode is nondeterministic and stays out of this core.)
 - NF-2: Standalone / no AI. No runtime dependency on any AI service. The core prerequisites are
   *Godot (already installed by a Godot dev) + the gdmutant CLI*, installed from PyPI with `pip`,
-  `pipx` or `uv` (see the README). Two things sit just outside that core. The JUnit runners need the
-  project's test-framework addon present, which any project already using GdUnit4 or GUT has, and
-  `--since` and `--require-clean` call git, so they need git on the path and the file in a repo.
+  `pipx` or `uv` (see the guide's Install section). Two things sit just outside that core. The
+  JUnit runners need the project's test-framework addon present, which any project already using
+  GdUnit4 or GUT has, and `--since` and `--require-clean` call git, so they need git on the path
+  and the file in a repo.
 - NF-3: Engine ⊥ adapter decoupling. `engine/` contains no GDScript-specific assumptions. Everything
   language-specific lives in `adapters/<lang>/`. A new language must not require touching the engine.
 
@@ -155,36 +212,68 @@ reports survivors, the mutants no test killed. Three goals shape every decision 
 - NF-5: Mutant validity. The adapter must never hand the runner un-parseable source. A mutation that
   would produce invalid GDScript is detected (re-parse check) and classified `invalid` (→ `CompileError`
   in the report), never counted as `killed`. A wrong mutant means a silently wrong survivor report,
-  the worst failure.
+  the worst failure. Under GdUnit4 and GUT, a mutant that parses but that Godot refuses to compile
+  (a type error, or a warning the project treats as an error) is also `invalid`, when Godot's output
+  names its file. A baseline whose output says a file to mutate did not compile is refused. Any
+  other file that did not compile is named in a warning when the run still wrote its report; when
+  it did not (GdUnit4 writes none once a test file fails to compile), the baseline is refused.
 
-  Oracle boundary: the validity check is gdtoolkit's parser, not Godot itself. A
-  mutant gdtoolkit accepts but Godot rejects at load fails toward score-*inflation* (the suite errors →
-  `error`, or writes no report → `error` via the runner's freshness guard), never toward a false
-  survivor. The live self-test (`tests/test_selftest_live.py`) bounds this for the corpus: it boots
-  all 18 gdtoolkit-accepted mutants (16 token swaps plus 2 statement deletions) into real Godot and
-  asserts zero `RuntimeError` outcomes, so for that mutant set, gdtoolkit and Godot's parsers are
-  confirmed to agree (a Godot-rejected mutant would surface as `error`, failing the assertion). A
-  dedicated `godot --check-only` parse-agreement probe over arbitrary mutants is a fast-follow.
+  Oracle boundary: the validity check is gdtoolkit's parser, not Godot itself. A mutant gdtoolkit
+  accepts but Godot rejects at load is `invalid` under GdUnit4 and GUT when Godot names its file.
+  Otherwise, and under `--runner command`, it fails toward score-*inflation* (the suite errors →
+  `error` or `killed`, or writes no report → `error` via the runner's freshness guard), never toward
+  a false survivor. The live self-test (`tests/test_selftest_live.py`) bounds this for the corpus:
+  it boots all 18 gdtoolkit-accepted mutants (16 token swaps plus 2 statement deletions) into real
+  Godot and asserts zero `RuntimeError` and `CompileError` outcomes, so for that mutant set,
+  gdtoolkit and Godot's parsers are confirmed to agree (a Godot-rejected mutant would surface as
+  `invalid` or `error`, failing the assertion). A dedicated `godot --check-only` parse-agreement probe over arbitrary mutants is a fast-follow.
 
   Generation-time exclusions: the re-parse check is only the second half of the validity story, and
-  it cannot see the first. gdtoolkit's grammar carries no type information, so it accepts source
-  Godot later rejects. The GDScript adapter therefore refuses to generate four shapes at all: a `%`
-  that formats a string, a `+` that joins strings, a `+=` that appends to one, and a property
-  initializer whose stored value can never be read back. GDScript's `String` defines no `-`, so each
+  it cannot see the first. gdtoolkit's grammar carries no type information, and it carries no
+  reading of what an overloaded token *means* where it sits, so it accepts source Godot later
+  rejects and source that was never the operation the catalog took it for. The GDScript adapter
+  therefore refuses to generate five shapes at all: a `%`
+  that formats a string, a `+` that joins strings, a `+=` that appends to one, a property
+  initializer whose stored value can never be read back, and a `/` or `%` punctuating a node path.
+  GDScript's `String` defines no `-`, so each
   of the first three would yield a mutant Godot rejects rather than one a test could disagree with.
   The fourth is inert by language rule: GDScript does not run a property's setter on the initializer
   in its own declaration, so when a custom getter means nothing ever reads the backing field again,
-  no change to that initializer can alter behavior. FG-2.1's return-path guard on statement deletion
+  no change to that initializer can alter behavior. The fifth is a mutant of the wrong thing
+  entirely: `$Sprite2D/Label` is a path to a node, so its `/` is a separator and swapping it for `*`
+  addresses a different node instead of computing a different number. NF-5 cannot see that one at
+  all, because `$Sprite2D*Label` parses perfectly well. FG-2.1's return-path guard on statement
+  deletion
   is the same policy applied to a whole statement. An excluded mutant is never generated, so it never
   reaches the denominator, and the score reads higher than a run that emitted it. That is the honest
   direction, because the excluded shapes are broken or inert mutants rather than gaps a test could
   have closed, but it does mean a score is not comparable across a version that added an exclusion.
-- NF-6: Performance headroom. v0.1 runs the full suite per mutant (simple, correct). Booting Godot
-  per mutant is slow, so the design leaves clean seams for two speedups. Both have since shipped:
-  `--jobs N` evaluates mutants in parallel, each on its own copy of the project, and `--since
-  <ref>` mutates only the lines a diff changed. The remaining, still-deferred lever is
-  coverage-gated selection (only run tests that cover the mutated line), which the seam preserves
-  without reshaping the engine.
+- NF-6: Performance headroom. v0.1 ran the full suite per mutant (simple, correct). Booting Godot
+  per mutant is slow, so the design leaves clean seams for three speedups, and all three have now
+  shipped (two more levers are still open, named at the end of this item): `--jobs N` evaluates mutants in parallel, each on its own copy of the project, `--since
+  <ref>` mutates only the lines a diff changed, and coverage-gated selection
+  ([ADR-0017](../decisions/0017-markers-for-no-coverage-and-test-selection.md)) runs only the tests
+  that reach the mutated line. That last one landed in steps: marker placement in the GDScript
+  adapter, then the marker run and the *no coverage* verdict (`--coverage-analysis all`), then
+  per-test-file selection (`--coverage-analysis per-file`) for the two JUnit runners. All of it is
+  off by default, and stays off:
+  [ADR-0018](../decisions/0018-coverage-analysis-stays-off-by-default.md) measured all three
+  settings on three real projects and found that turning either of them on by default would stop a
+  working run on two of them. What it saves is test time, not Godot startup time: each mutant still
+  gets its own
+  Godot process (ADR-0011), so a suite whose cost is mostly starting Godot gains little, and one
+  whose cost is spread unevenly across many test files gains a lot. Keeping one Godot alive across
+  mutants stays out of scope, and
+  [ADR-0019](../decisions/0019-one-godot-per-mutant-stays.md) now measures why rather than citing one
+  issue: a reused process leaks a static variable, an autoload's field and a node left in the tree,
+  each of which turns a survivor into a mutant reported killed, and no reload available from GDScript
+  resets any of them. That ADR also measures the prize, 1.4x to 1.9x on a real project, and records
+  the three things that would reopen the question. The command runner cannot select, because an exit
+  code cannot say which tests ran. Beyond one machine, `--shard k/n` (FG-6.3) gives each of n
+  machines its own slice of the mutants, and `--load-baseline` (FG-6.4) lets them share one
+  coverage map. Two levers are still open. One is a kill that costs one
+  test file instead of the whole suite. The other is reusing results between runs, so a mutant whose
+  code and tests have not changed is not run again (planned, not built).
 - NF-7: Safe source writes. Every write to a source file either lands whole or does not happen at
   all. gdmutant rewrites the user's own file twice per mutant (§4), and a plain in-place write empties
   the file before putting anything back, so a crash inside that window would destroy the file instead
@@ -264,7 +353,7 @@ retries stops that second write, it raises and the mutant stays where it is. Thi
 warns when git holds no copy of a file it is about to mutate, and why `--require-clean` refuses to
 start without one. NF-7 governs what each individual write guarantees, and what it does not.
 
-Under `--jobs N` this changes. Each worker gets its own copy of the whole project and mutates the file
+Under `--jobs N` this changes. Each worker gets its own copy of the whole project, except every `.git` and any link that can't be followed, and mutates the file
 inside that copy, so workers can never collide on one file and the real source is never written to on
 that path.
 
@@ -302,6 +391,13 @@ All five shipped.
 ### Tier B: designed for but not built in v0.1
 
 Since shipped: the HTML report (`--html`), the
-incremental/diff-scoped mode (`--since`), and parallel evaluation (`--jobs`). Still deferred:
-coverage-gated mutant selection (the NF-6 seam), the optional LLM-semantic mutant mode, and additional
-language adapters.
+incremental/diff-scoped mode (`--since`), parallel evaluation (`--jobs`), splitting a run across
+machines (`--shard`), and coverage-gated mutant
+selection (the NF-6 seam), built in the steps of
+[ADR-0017](../decisions/0017-markers-for-no-coverage-and-test-selection.md), of which step 1 (marker
+placement), step 2 (the marker run and the *no coverage* verdict) and step 3 (per-test-file
+selection for the two JUnit runners) have landed, and step 5 (the decision on the default) is
+settled in [ADR-0018](../decisions/0018-coverage-analysis-stays-off-by-default.md): `off`, with the
+measurements and the trigger that would reopen it. Still in progress there: the command runner's own
+selection contract. Still deferred: the optional LLM-semantic mutant mode, and additional language
+adapters.
